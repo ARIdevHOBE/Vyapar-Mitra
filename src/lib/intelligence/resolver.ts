@@ -1,0 +1,626 @@
+import {
+  formatDeliveryDateDisplay,
+  parseDeliveryDateText,
+  parseDeliveryTimeText,
+} from '@/lib/dates';
+import { isUnitCompatible, normalizeLookupKey, parseQuantityText } from '@/lib/normalize';
+import type { ExtractionLine, ExtractionResult } from './schema';
+import { trigramSimilarity } from './trigram';
+
+export const TRIGRAM_SUGGESTION_FLOOR = 0.3;
+export const MAX_SUGGESTIONS = 3;
+
+export interface CustomerRecord {
+  id: string;
+  name: string;
+  nameKey: string;
+  locality: string;
+  defaultAddress: string | null;
+  discountBps: number;
+  active: boolean;
+}
+
+export interface ProductRecord {
+  id: string;
+  sku: string;
+  name: string;
+  nameKey: string;
+  variantLabel: string;
+  sellUnit: string;
+  unitPricePaise: string;
+  active: boolean;
+  aliases: string[];
+  onHand: number | null;
+}
+
+export interface CustomerResolution {
+  status: 'resolved' | 'ambiguous' | 'unresolved';
+  customer: CustomerRecord | null;
+  candidates: CustomerRecord[];
+  issueMessage?: string;
+}
+
+export interface ProductCandidate {
+  product: ProductRecord;
+  score: number;
+  matchType: 'exact_sku' | 'exact_name' | 'exact_alias' | 'trigram';
+}
+
+export interface ProductResolution {
+  status: 'resolved' | 'ambiguous' | 'unresolved';
+  product: ProductRecord | null;
+  candidates: ProductCandidate[];
+  issueMessage?: string;
+}
+
+export interface ProposedDraftLine {
+  clientLineId: string;
+  originalMention: string;
+  productText: string;
+  variantText: string | null;
+  quantityText: string | null;
+  unitText: string | null;
+  productId: string | null;
+  sku: string | null;
+  name: string | null;
+  variantLabel: string | null;
+  sellUnit: string | null;
+  unitPricePaise: string | null;
+  onHand: number | null;
+  quantity: number | null;
+  candidates: ProductCandidate[];
+  issues: LineIssue[];
+}
+
+export interface LineIssue {
+  code:
+    | 'AMBIGUOUS_PRODUCT'
+    | 'UNKNOWN_PRODUCT'
+    | 'MISSING_QUANTITY'
+    | 'INVALID_QUANTITY'
+    | 'INCOMPATIBLE_UNIT'
+    | 'INSUFFICIENT_STOCK'
+    | 'MISSING_STOCK'
+    | 'DUPLICATE_SKU';
+  message: string;
+}
+
+export interface BasketIssue {
+  code:
+    | 'UNSUPPORTED_INTENT'
+    | 'AMBIGUOUS_TARGET_ROW'
+    | 'MISSING_CUSTOMER'
+    | 'AMBIGUOUS_CUSTOMER'
+    | 'UNKNOWN_CUSTOMER'
+    | 'DISCOUNT_UNSUPPORTED'
+    | 'DELIVERY_ADDRESS_REQUIRED'
+    | 'DELIVERY_DATE_REVIEW'
+    | 'DELIVERY_TIME_AMPM'
+    | 'NO_LINES'
+    | 'TOO_MANY_LINES';
+  field?: string;
+  message: string;
+}
+
+export function resolveCustomerFromRecords(
+  customerText: string | null,
+  customers: ReadonlyArray<CustomerRecord>,
+): CustomerResolution {
+  const activeCustomers = customers.filter((c) => c.active);
+  if (!customerText || !customerText.trim()) {
+    return {
+      status: 'unresolved',
+      customer: null,
+      candidates: [],
+      issueMessage: 'Select a customer for this order.',
+    };
+  }
+
+  const query = normalizeLookupKey(customerText);
+
+  // 1. Exact full match on "name locality"
+  const fullMatches = activeCustomers.filter((c) => {
+    const withLocality = normalizeLookupKey(`${c.name} ${c.locality}`);
+    return withLocality === query;
+  });
+  if (fullMatches.length === 1) {
+    return { status: 'resolved', customer: fullMatches[0]!, candidates: fullMatches };
+  }
+
+  // 2. Exact match on name_key
+  const nameMatches = activeCustomers.filter((c) => c.nameKey === query);
+  if (nameMatches.length === 1) {
+    return { status: 'resolved', customer: nameMatches[0]!, candidates: nameMatches };
+  }
+
+  if (nameMatches.length > 1) {
+    // Disambiguate if locality keyword is contained in customerText
+    const localityFiltered = nameMatches.filter((c) =>
+      query.includes(normalizeLookupKey(c.locality)),
+    );
+    if (localityFiltered.length === 1) {
+      return {
+        status: 'resolved',
+        customer: localityFiltered[0]!,
+        candidates: localityFiltered,
+      };
+    }
+    return {
+      status: 'ambiguous',
+      customer: null,
+      candidates: nameMatches,
+      issueMessage: `Which ${nameMatches[0]!.name}? Choose locality.`,
+    };
+  }
+
+  // 3. Name_key contained in query with locality
+  const prefixMatches = activeCustomers.filter(
+    (c) => query.startsWith(c.nameKey) && query.includes(normalizeLookupKey(c.locality)),
+  );
+  if (prefixMatches.length === 1) {
+    return { status: 'resolved', customer: prefixMatches[0]!, candidates: prefixMatches };
+  }
+
+  // 4. Trigram suggestion ranking (never auto-selected)
+  const ranked = activeCustomers
+    .map((c) => ({
+      customer: c,
+      score: Math.max(
+        trigramSimilarity(query, c.nameKey),
+        trigramSimilarity(query, `${c.nameKey} ${normalizeLookupKey(c.locality)}`),
+      ),
+    }))
+    .filter((entry) => entry.score >= TRIGRAM_SUGGESTION_FLOOR)
+    .sort((a, b) => b.score - a.score || a.customer.name.localeCompare(b.customer.name))
+    .slice(0, MAX_SUGGESTIONS)
+    .map((e) => e.customer);
+
+  return {
+    status: 'unresolved',
+    customer: null,
+    candidates: ranked,
+    issueMessage:
+      ranked.length > 0
+        ? `Customer "${customerText.trim()}" not matched exactly. Choose a suggestion or search.`
+        : `Customer "${customerText.trim()}" not found. Search customers.`,
+  };
+}
+
+function matchesVariantTerms(product: ProductRecord, variantTerms: string[]): boolean {
+  if (variantTerms.length === 0) return true;
+  const haystack = normalizeLookupKey(
+    `${product.sku} ${product.name} ${product.variantLabel} ${product.aliases.join(' ')}`,
+  );
+  return variantTerms.every((term) => haystack.includes(term));
+}
+
+export function resolveProductFromRecords(
+  productText: string,
+  variantText: string | null,
+  products: ReadonlyArray<ProductRecord>,
+): ProductResolution {
+  const activeProducts = products.filter((p) => p.active);
+  const query = normalizeLookupKey(productText);
+  const variantNorm = variantText ? normalizeLookupKey(variantText) : '';
+  const combinedQuery = variantNorm && !query.includes(variantNorm) ? `${query} ${variantNorm}` : query;
+  const variantTokens = variantNorm ? variantNorm.split(/\s+/).filter(Boolean) : [];
+
+  // 1. Exact SKU
+  const skuMatches = activeProducts.filter(
+    (p) => normalizeLookupKey(p.sku) === query || normalizeLookupKey(p.sku) === combinedQuery,
+  );
+  if (skuMatches.length === 1) {
+    return {
+      status: 'resolved',
+      product: skuMatches[0]!,
+      candidates: [{ product: skuMatches[0]!, score: 1, matchType: 'exact_sku' }],
+    };
+  }
+
+  // 2. Exact full name / normalized name_key
+  const nameMatches = activeProducts.filter(
+    (p) => p.nameKey === query || p.nameKey === combinedQuery,
+  );
+  if (nameMatches.length === 1) {
+    return {
+      status: 'resolved',
+      product: nameMatches[0]!,
+      candidates: [{ product: nameMatches[0]!, score: 1, matchType: 'exact_name' }],
+    };
+  }
+
+  // 3. Exact curated alias (try combinedQuery first, then query)
+  let aliasMatches = activeProducts.filter((p) =>
+    p.aliases.some((a) => normalizeLookupKey(a) === combinedQuery),
+  );
+  if (aliasMatches.length === 0) {
+    aliasMatches = activeProducts.filter((p) =>
+      p.aliases.some((a) => normalizeLookupKey(a) === query),
+    );
+  }
+  if (variantTokens.length > 0 && aliasMatches.length > 1) {
+    const filtered = aliasMatches.filter((p) => matchesVariantTerms(p, variantTokens));
+    if (filtered.length > 0) aliasMatches = filtered;
+  }
+
+  if (aliasMatches.length === 1) {
+    return {
+      status: 'resolved',
+      product: aliasMatches[0]!,
+      candidates: [{ product: aliasMatches[0]!, score: 1, matchType: 'exact_alias' }],
+    };
+  }
+  if (aliasMatches.length > 1) {
+    return {
+      status: 'ambiguous',
+      product: null,
+      candidates: aliasMatches
+        .sort((a, b) => a.sku.localeCompare(b.sku))
+        .map((p) => ({ product: p, score: 1, matchType: 'exact_alias' })),
+      issueMessage: `Choose a variant for "${productText.trim()}".`,
+    };
+  }
+
+  // 4. Trigram ranking (floor 0.30, descending score then SKU). Never auto-select fuzzy hits.
+  const fuzzyRanked: ProductCandidate[] = activeProducts
+    .filter((p) => matchesVariantTerms(p, variantTokens))
+    .map((p) => {
+      const nameScore = trigramSimilarity(combinedQuery, p.nameKey);
+      const aliasBest = p.aliases.reduce(
+        (best, a) => Math.max(best, trigramSimilarity(combinedQuery, a)),
+        0,
+      );
+      return {
+        product: p,
+        score: Math.max(nameScore, aliasBest),
+        matchType: 'trigram' as const,
+      };
+    })
+    .filter((c) => c.score >= TRIGRAM_SUGGESTION_FLOOR)
+    .sort((a, b) => b.score - a.score || a.product.sku.localeCompare(b.product.sku))
+    .slice(0, MAX_SUGGESTIONS);
+
+  return {
+    status: 'unresolved',
+    product: null,
+    candidates: fuzzyRanked,
+    issueMessage:
+      fuzzyRanked.length > 0
+        ? `No exact match for "${productText.trim()}". Choose a variant or search catalogue.`
+        : `Product "${productText.trim()}" not found. Search catalogue.`,
+  };
+}
+
+function buildLineProposal(
+  clientLineId: string,
+  extracted: ExtractionLine,
+  products: ReadonlyArray<ProductRecord>,
+  fallback?: { quantity: number | null; unitText: string | null },
+): ProposedDraftLine {
+  const prodRes = resolveProductFromRecords(
+    extracted.productText,
+    extracted.variantText,
+    products,
+  );
+
+  const effectiveUnitText =
+    extracted.unitText ?? (extracted.operation === 'replace' ? fallback?.unitText ?? null : null);
+
+  let parsedQty: number | null = null;
+  const qtyIssues: LineIssue[] = [];
+
+  if (extracted.quantityText && extracted.quantityText.trim()) {
+    const qRes = parseQuantityText(extracted.quantityText, effectiveUnitText);
+    if (qRes.ok) {
+      parsedQty = qRes.quantity;
+    } else {
+      qtyIssues.push({ code: 'INVALID_QUANTITY', message: qRes.message });
+    }
+  } else if (extracted.operation === 'replace' && fallback?.quantity != null) {
+    parsedQty = fallback.quantity;
+  } else {
+    qtyIssues.push({ code: 'MISSING_QUANTITY', message: 'Enter a whole number quantity.' });
+  }
+
+  const issues: LineIssue[] = [];
+  if (prodRes.status === 'ambiguous') {
+    issues.push({
+      code: 'AMBIGUOUS_PRODUCT',
+      message: prodRes.issueMessage ?? 'Choose a variant.',
+    });
+  } else if (prodRes.status === 'unresolved') {
+    issues.push({
+      code: 'UNKNOWN_PRODUCT',
+      message: prodRes.issueMessage ?? 'Search catalogue to select a product.',
+    });
+  }
+
+  issues.push(...qtyIssues);
+
+  const product = prodRes.product;
+  if (product) {
+    const unitCheck = isUnitCompatible(effectiveUnitText, product.sellUnit);
+    if (!unitCheck.compatible) {
+      issues.push({
+        code: 'INCOMPATIBLE_UNIT',
+        message: unitCheck.message ?? `Specify quantity in ${product.sellUnit}s.`,
+      });
+    }
+
+    if (product.onHand === null) {
+      issues.push({
+        code: 'MISSING_STOCK',
+        message: 'Stock balance is missing for this product.',
+      });
+    } else if (parsedQty !== null && parsedQty > product.onHand) {
+      issues.push({
+        code: 'INSUFFICIENT_STOCK',
+        message: `${product.onHand} ${product.sellUnit}s available. You requested ${parsedQty}.`,
+      });
+    }
+  }
+
+  return {
+    clientLineId,
+    originalMention: extracted.evidence,
+    productText: extracted.productText,
+    variantText: extracted.variantText,
+    quantityText: extracted.quantityText,
+    unitText: effectiveUnitText,
+    productId: product?.id ?? null,
+    sku: product?.sku ?? null,
+    name: product?.name ?? null,
+    variantLabel: product?.variantLabel ?? null,
+    sellUnit: product?.sellUnit ?? null,
+    unitPricePaise: product?.unitPricePaise ?? null,
+    onHand: product?.onHand ?? null,
+    quantity: parsedQty,
+    candidates: prodRes.candidates,
+    issues,
+  };
+}
+
+export interface AppliedExtractionDraft {
+  unsupported: boolean;
+  unsupportedReason?: string;
+  customerResolution: CustomerResolution | null;
+  lines: ProposedDraftLine[];
+  deliveryDate: string | null;
+  deliveryDateText: string | null;
+  deliveryTimeText: string | null;
+  deliveryAddress: string | null;
+  notes: string | null;
+  discountRequest: 'none' | 'usual' | 'other';
+  basketIssues: BasketIssue[];
+}
+
+export function applyExtractionToDraft(params: {
+  extraction: ExtractionResult;
+  submittedText: string;
+  anchorIsoDate: string;
+  customers: ReadonlyArray<CustomerRecord>;
+  products: ReadonlyArray<ProductRecord>;
+  existingDraft?: {
+    customerId: string | null;
+    lines: ProposedDraftLine[];
+    deliveryDate: string | null;
+    deliveryDateText: string | null;
+    deliveryTimeText: string | null;
+    deliveryAddress: string | null;
+    notes: string | null;
+    discountRequest: 'none' | 'usual' | 'other';
+  };
+  activeRowIndex?: number | null;
+}): AppliedExtractionDraft {
+  const { extraction, submittedText, anchorIsoDate, customers, products, existingDraft, activeRowIndex } =
+    params;
+
+  const basketIssues: BasketIssue[] = [];
+
+  if (extraction.intent === 'unsupported') {
+    return {
+      unsupported: true,
+      unsupportedReason:
+        'OrderFlow Stage A supports creating or updating an order draft only. Sending messages, cancelling saved orders, shipment tracking, and price edits are not supported here.',
+      customerResolution: null,
+      lines: existingDraft?.lines ?? [],
+      deliveryDate: existingDraft?.deliveryDate ?? null,
+      deliveryDateText: existingDraft?.deliveryDateText ?? null,
+      deliveryTimeText: existingDraft?.deliveryTimeText ?? null,
+      deliveryAddress: existingDraft?.deliveryAddress ?? null,
+      notes: existingDraft?.notes ?? null,
+      discountRequest: existingDraft?.discountRequest ?? 'none',
+      basketIssues: [
+        {
+          code: 'UNSUPPORTED_INTENT',
+          message:
+            'Supported workflow: create or amend an order draft, review stock and totals, and confirm.',
+        },
+      ],
+    };
+  }
+
+  // Customer resolution (for amend without new customerText, preserve existing)
+  let customerResolution: CustomerResolution | null = null;
+  if (extraction.customerText) {
+    customerResolution = resolveCustomerFromRecords(extraction.customerText, customers);
+    if (customerResolution.status === 'ambiguous') {
+      basketIssues.push({
+        code: 'AMBIGUOUS_CUSTOMER',
+        field: 'customer',
+        message: customerResolution.issueMessage ?? 'Select customer locality.',
+      });
+    } else if (customerResolution.status === 'unresolved') {
+      basketIssues.push({
+        code: 'UNKNOWN_CUSTOMER',
+        field: 'customer',
+        message: customerResolution.issueMessage ?? 'Select customer.',
+      });
+    }
+  } else if (existingDraft?.customerId) {
+    const existingCustomer = customers.find((c) => c.id === existingDraft.customerId) ?? null;
+    customerResolution = existingCustomer
+      ? { status: 'resolved', customer: existingCustomer, candidates: [existingCustomer] }
+      : null;
+  } else {
+    basketIssues.push({
+      code: 'MISSING_CUSTOMER',
+      field: 'customer',
+      message: 'Select a customer for this order.',
+    });
+  }
+
+  // Lines merge / replacement
+  let lines: ProposedDraftLine[] = existingDraft ? [...existingDraft.lines] : [];
+  if (extraction.intent === 'create' && !existingDraft) {
+    lines = extraction.lines.map((line, idx) =>
+      buildLineProposal(`line-${idx + 1}`, line, products),
+    );
+  } else {
+    for (const extLine of extraction.lines) {
+      if (extLine.operation === 'add') {
+        lines.push(buildLineProposal(`line-${lines.length + 1}-${Date.now()}`, extLine, products));
+      } else if (extLine.operation === 'replace' || extLine.operation === 'remove') {
+        const targetIdx =
+          activeRowIndex !== null && activeRowIndex !== undefined
+            ? activeRowIndex
+            : lines.length === 1
+              ? 0
+              : null;
+
+        if (targetIdx === null || targetIdx < 0 || targetIdx >= lines.length) {
+          basketIssues.push({
+            code: 'AMBIGUOUS_TARGET_ROW',
+            field: 'lines',
+            message: 'Select which order row this correction applies to.',
+          });
+          continue;
+        }
+
+        if (extLine.operation === 'remove') {
+          lines.splice(targetIdx, 1);
+        } else {
+          const prev = lines[targetIdx]!;
+          lines[targetIdx] = buildLineProposal(prev.clientLineId, extLine, products, {
+            quantity: prev.quantity,
+            unitText: prev.unitText ?? prev.sellUnit,
+          });
+        }
+      }
+    }
+  }
+
+  // Duplicate SKU detection across resolved lines
+  const seenProducts = new Map<string, number>();
+  lines.forEach((line, idx) => {
+    if (!line.productId) return;
+    if (seenProducts.has(line.productId)) {
+      line.issues.push({
+        code: 'DUPLICATE_SKU',
+        message: `Duplicate item (${line.sku}). Merge quantities into a single row or remove duplicate.`,
+      });
+      const firstIdx = seenProducts.get(line.productId)!;
+      if (!lines[firstIdx]!.issues.some((i) => i.code === 'DUPLICATE_SKU')) {
+        lines[firstIdx]!.issues.push({
+          code: 'DUPLICATE_SKU',
+          message: `Duplicate item (${line.sku}). Merge quantities into a single row or remove duplicate.`,
+        });
+      }
+    } else {
+      seenProducts.set(line.productId, idx);
+    }
+  });
+
+  if (lines.length === 0) {
+    basketIssues.push({
+      code: 'NO_LINES',
+      field: 'lines',
+      message: 'Add at least one product line.',
+    });
+  } else if (lines.length > 20) {
+    basketIssues.push({
+      code: 'TOO_MANY_LINES',
+      field: 'lines',
+      message: 'Maximum 20 lines allowed per order.',
+    });
+  }
+
+  // Discount request
+  const discountRequest =
+    extraction.discountRequest !== 'none'
+      ? extraction.discountRequest
+      : existingDraft?.discountRequest ?? 'none';
+
+  if (discountRequest === 'other') {
+    basketIssues.push({
+      code: 'DISCOUNT_UNSUPPORTED',
+      field: 'discount',
+      message:
+        'Custom discount rates are not supported. Select authorized usual discount or no discount.',
+    });
+  }
+
+  // Delivery date & time
+  const rawDateText = extraction.deliveryDateText ?? existingDraft?.deliveryDateText ?? null;
+  let resolvedDeliveryDate = existingDraft?.deliveryDate ?? null;
+  if (extraction.deliveryDateText) {
+    const dateRes = parseDeliveryDateText(extraction.deliveryDateText, anchorIsoDate, submittedText);
+    resolvedDeliveryDate = dateRes.resolvedDate;
+    if (dateRes.requiresExplicitReview) {
+      basketIssues.push({
+        code: 'DELIVERY_DATE_REVIEW',
+        field: 'deliveryDate',
+        message:
+          dateRes.message ??
+          (dateRes.resolvedDate
+            ? `Confirm delivery date ${formatDeliveryDateDisplay(dateRes.resolvedDate)}.`
+            : 'Select delivery date.'),
+      });
+    }
+  }
+
+  const rawTimeText = extraction.deliveryTimeText ?? existingDraft?.deliveryTimeText ?? null;
+  let normalizedTime = rawTimeText;
+  if (rawTimeText) {
+    const timeRes = parseDeliveryTimeText(rawTimeText);
+    normalizedTime = timeRes.normalizedTime;
+    if (timeRes.needsAmPmClarification) {
+      basketIssues.push({
+        code: 'DELIVERY_TIME_AMPM',
+        field: 'deliveryTime',
+        message: timeRes.message ?? 'Clarify AM or PM for delivery time.',
+      });
+    }
+  }
+
+  const resolvedCustomer = customerResolution?.customer ?? null;
+  const deliveryAddress =
+    extraction.addressText ??
+    existingDraft?.deliveryAddress ??
+    resolvedCustomer?.defaultAddress ??
+    null;
+
+  const hasDeliveryRequest = Boolean(rawDateText || rawTimeText || extraction.addressText);
+  if (hasDeliveryRequest && (!deliveryAddress || !deliveryAddress.trim())) {
+    basketIssues.push({
+      code: 'DELIVERY_ADDRESS_REQUIRED',
+      field: 'deliveryAddress',
+      message: 'Delivery requested without an address. Enter a delivery address.',
+    });
+  }
+
+  const notes = extraction.instructions ?? existingDraft?.notes ?? null;
+
+  return {
+    unsupported: false,
+    customerResolution,
+    lines,
+    deliveryDate: resolvedDeliveryDate,
+    deliveryDateText: rawDateText,
+    deliveryTimeText: normalizedTime,
+    deliveryAddress,
+    notes,
+    discountRequest,
+    basketIssues,
+  };
+}

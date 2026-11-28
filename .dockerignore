@@ -1,0 +1,26 @@
+# Version control & local dependencies
+.git
+.gitignore
+node_modules
+.next
+out
+dist
+build
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Tests, reports, logs, and docs not needed at runtime
+playwright-report
+test-results
+blob-report
+.playwright
+coverage
+.vitest
+*.log
+tests

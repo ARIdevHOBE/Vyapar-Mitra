@@ -1,0 +1,683 @@
+import crypto from 'node:crypto';
+import { Pool } from 'pg';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { getPgSslConfig, withActorTx } from '@/lib/db';
+import { AppError } from '@/lib/errors';
+import { confirmOrderTransaction } from '@/lib/orders/confirm';
+import { buildOrderPreview } from '@/lib/orders/preview';
+import {
+  listWorkspaceOrders,
+  searchWorkspaceCustomers,
+  searchWorkspaceProducts,
+} from '@/lib/orders/catalog';
+
+const RUNTIME_URL = process.env.DATABASE_RUNTIME_URL;
+const MIGRATION_URL = process.env.DATABASE_MIGRATION_URL;
+
+const WORKSPACE_A = '11111111-1111-4111-8111-111111111111';
+const WORKSPACE_B = '22222222-2222-4222-8222-222222222222';
+const ACTOR_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const ACTOR_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+const SHARMA_ID = 'c1111111-1111-4111-8111-111111111101';
+const COLA_ID = 'd1111111-1111-4111-8111-111111111101';
+const ZERO_ID = 'd1111111-1111-4111-8111-111111111102';
+const SOAP_ID = 'd1111111-1111-4111-8111-111111111103';
+
+const SIGNING = {
+  secret: 'integration-test-signing-secret-at-least-32-bytes',
+  keyId: 'v1',
+};
+
+const describeDb = RUNTIME_URL && MIGRATION_URL ? describe : describe.skip;
+
+describeDb('PostgreSQL transactional, RLS, and concurrency invariants', () => {
+  let runtimePool: Pool;
+  let adminPool: Pool;
+
+  beforeAll(() => {
+    runtimePool = new Pool({
+      connectionString: RUNTIME_URL,
+      ssl: getPgSslConfig(RUNTIME_URL!),
+      max: 6,
+    });
+    adminPool = new Pool({
+      connectionString: MIGRATION_URL,
+      ssl: getPgSslConfig(MIGRATION_URL!),
+      max: 2,
+    });
+  });
+
+  afterAll(async () => {
+    await runtimePool?.end();
+    await adminPool?.end();
+  });
+
+  beforeEach(async () => {
+    // Reset synthetic test workspace rows to clean opening balances before each test.
+    await adminPool.query(`DELETE FROM orderflow.stock_movements WHERE workspace_id IN ($1, $2)`, [
+      WORKSPACE_A,
+      WORKSPACE_B,
+    ]);
+    await adminPool.query(`DELETE FROM orderflow.order_lines WHERE workspace_id IN ($1, $2)`, [
+      WORKSPACE_A,
+      WORKSPACE_B,
+    ]);
+    await adminPool.query(`DELETE FROM orderflow.orders WHERE workspace_id IN ($1, $2)`, [
+      WORKSPACE_A,
+      WORKSPACE_B,
+    ]);
+    await adminPool.query(
+      `UPDATE orderflow.stock SET on_hand = opening_qty WHERE workspace_id IN ($1, $2)`,
+      [WORKSPACE_A, WORKSPACE_B],
+    );
+    await adminPool.query(
+      `UPDATE orderflow.products SET unit_price_paise = 4000, active = true WHERE id = $1`,
+      [COLA_ID],
+    );
+    await adminPool.query(
+      `UPDATE orderflow.customers SET discount_bps = 500, active = true WHERE id = $1`,
+      [SHARMA_ID],
+    );
+  });
+
+  it('prevents oversell on concurrent last-stock confirmations using barrier', async () => {
+    const p1 = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: ZERO_ID, quantity: 8 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    const p2 = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: ZERO_ID, quantity: 8 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    expect(p1.token).toBeTruthy();
+    expect(p2.token).toBeTruthy();
+
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const runWithBarrier = (token: string) =>
+      withActorTx(
+        ACTOR_A,
+        async (c) => {
+          arrived += 1;
+          if (arrived === 2) releaseBarrier();
+          await barrier;
+          return confirmOrderTransaction(c, {
+            token,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            signingOverride: SIGNING,
+          });
+        },
+        runtimePool,
+      );
+
+    const results = await Promise.allSettled([
+      runWithBarrier(p1.token!),
+      runWithBarrier(p2.token!),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      code: 'STALE_REVIEW',
+    });
+
+    const stockRes = await adminPool.query<{ on_hand: number }>(
+      `SELECT on_hand FROM orderflow.stock WHERE workspace_id = $1 AND product_id = $2`,
+      [WORKSPACE_A, ZERO_ID],
+    );
+    expect(stockRes.rows[0]?.on_hand).toBe(4);
+  });
+
+  it('deduplicates simultaneous same-draft confirmations to 201 and 200 with one order ID', async () => {
+    const draftId = crypto.randomUUID();
+    const preview = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId,
+              customerId: SHARMA_ID,
+              discountRequest: 'usual',
+              deliveryDate: '2026-11-29',
+              deliveryTimeText: 'before 10 AM',
+              deliveryAddress: '14 Park Road',
+              notes: null,
+              lines: [
+                { clientLineId: 'l1', productId: COLA_ID, quantity: 2 },
+                { clientLineId: 'l2', productId: SOAP_ID, quantity: 3 },
+              ],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const submit = () =>
+      withActorTx(
+        ACTOR_A,
+        async (c) => {
+          arrived += 1;
+          if (arrived === 2) releaseBarrier();
+          await barrier;
+          return confirmOrderTransaction(c, {
+            token: preview.token!,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            signingOverride: SIGNING,
+          });
+        },
+        runtimePool,
+      );
+
+    const [r1, r2] = await Promise.all([submit(), submit()]);
+    expect(r1.order.id).toBe(r2.order.id);
+    expect([r1.status, r2.status].sort()).toEqual([200, 201]);
+
+    const stockRes = await adminPool.query<{ sku: string; on_hand: number }>(
+      `SELECT p.sku, s.on_hand FROM orderflow.stock s
+       JOIN orderflow.products p ON p.id = s.product_id
+       WHERE s.workspace_id = $1 ORDER BY p.sku`,
+      [WORKSPACE_A],
+    );
+    const bySku = Object.fromEntries(stockRes.rows.map((r) => [r.sku, r.on_hand]));
+    expect(bySku.COLA750).toBe(28);
+    expect(bySku.SOAP100).toBe(47);
+  });
+
+  it('returns 409 CONFLICT_DRAFT when same draft UUID is re-confirmed with different content', async () => {
+    const draftId = crypto.randomUUID();
+    const first = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId,
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 1 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    const committed = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        confirmOrderTransaction(c, {
+          token: first.token!,
+          actorId: ACTOR_A,
+          workspaceId: WORKSPACE_A,
+          signingOverride: SIGNING,
+        }),
+      runtimePool,
+    );
+
+    const second = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId,
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 2 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    await expect(
+      withActorTx(
+        ACTOR_A,
+        (c) =>
+          confirmOrderTransaction(c, {
+            token: second.token!,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            signingOverride: SIGNING,
+          }),
+        runtimePool,
+      ),
+    ).rejects.toMatchObject({
+      code: 'CONFLICT_DRAFT',
+      status: 409,
+      existingOrderId: committed.order.id,
+    });
+  });
+
+  it('rejects stale terms when price changes between preview and commit', async () => {
+    const preview = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 1 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    await adminPool.query(
+      `UPDATE orderflow.products SET unit_price_paise = 4200 WHERE id = $1`,
+      [COLA_ID],
+    );
+
+    await expect(
+      withActorTx(
+        ACTOR_A,
+        (c) =>
+          confirmOrderTransaction(c, {
+            token: preview.token!,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            signingOverride: SIGNING,
+          }),
+        runtimePool,
+      ),
+    ).rejects.toMatchObject({ code: 'STALE_REVIEW', status: 409 });
+  });
+
+  it('rolls back order header, lines, movements, and stock on mid-transaction failure', async () => {
+    const preview = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 2 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    await expect(
+      withActorTx(
+        ACTOR_A,
+        (c) =>
+          confirmOrderTransaction(c, {
+            token: preview.token!,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            signingOverride: SIGNING,
+            onAfterHeaderInsert: () => {
+              throw new AppError(500, 'DATABASE_UNAVAILABLE', 'Simulated mid-tx constraint failure');
+            },
+          }),
+        runtimePool,
+      ),
+    ).rejects.toThrow();
+
+    const ordersCount = await adminPool.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM orderflow.orders WHERE workspace_id = $1`,
+      [WORKSPACE_A],
+    );
+    expect(ordersCount.rows[0]?.cnt).toBe('0');
+
+    const stockRes = await adminPool.query<{ on_hand: number }>(
+      `SELECT on_hand FROM orderflow.stock WHERE workspace_id = $1 AND product_id = $2`,
+      [WORKSPACE_A, COLA_ID],
+    );
+    expect(stockRes.rows[0]?.on_hand).toBe(30);
+  });
+
+  it('returns 410 on expired uncommitted token, but recovers committed order on expired replay', async () => {
+    const issuedAt = new Date('2026-11-28T09:00:00+05:30');
+    const expiredAt = new Date('2026-11-28T09:15:00+05:30');
+
+    const freshExpiredPreview = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            now: issuedAt,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 1 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    await expect(
+      withActorTx(
+        ACTOR_A,
+        (c) =>
+          confirmOrderTransaction(c, {
+            token: freshExpiredPreview.token!,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            now: expiredAt,
+            signingOverride: SIGNING,
+          }),
+        runtimePool,
+      ),
+    ).rejects.toMatchObject({ code: 'PREVIEW_EXPIRED', status: 410 });
+
+    // Commit before expiry, then replay after expiry
+    const committedPreview = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            now: issuedAt,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: SHARMA_ID,
+              discountRequest: 'none',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 1 }],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    const firstConfirm = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        confirmOrderTransaction(c, {
+          token: committedPreview.token!,
+          actorId: ACTOR_A,
+          workspaceId: WORKSPACE_A,
+          now: issuedAt,
+          signingOverride: SIGNING,
+        }),
+      runtimePool,
+    );
+    expect(firstConfirm.status).toBe(201);
+
+    const expiredReplay = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        confirmOrderTransaction(c, {
+          token: committedPreview.token!,
+          actorId: ACTOR_A,
+          workspaceId: WORKSPACE_A,
+          now: expiredAt,
+          signingOverride: SIGNING,
+        }),
+      runtimePool,
+    );
+    expect(expiredReplay.status).toBe(200);
+    expect(expiredReplay.order.id).toBe(firstConfirm.order.id);
+  });
+
+  it('enforces tenant boundaries and clears transaction-local identity across single-connection pool reuse', async () => {
+    const singleConnPool = new Pool({
+      connectionString: RUNTIME_URL,
+      ssl: getPgSslConfig(RUNTIME_URL!),
+      max: 1,
+    });
+    try {
+      const previewA = await withActorTx(
+        ACTOR_A,
+        (c) =>
+          buildOrderPreview(
+            c,
+            {
+              actorId: ACTOR_A,
+              workspaceId: WORKSPACE_A,
+              input: {
+                draftId: crypto.randomUUID(),
+                customerId: SHARMA_ID,
+                discountRequest: 'none',
+                deliveryDate: null,
+                deliveryTimeText: null,
+                deliveryAddress: null,
+                notes: null,
+                lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 1 }],
+              },
+              signingOverride: SIGNING,
+            },
+          ),
+        singleConnPool,
+      );
+      await withActorTx(
+        ACTOR_A,
+        (c) =>
+          confirmOrderTransaction(c, {
+            token: previewA.token!,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            signingOverride: SIGNING,
+          }),
+        singleConnPool,
+      );
+
+      // Same pooled connection reused by Actor B: cannot see A's orders, customers, or products
+      const ordersB = await withActorTx(
+        ACTOR_B,
+        (c) => listWorkspaceOrders(c, WORKSPACE_B, null, 25),
+        singleConnPool,
+      );
+      expect(ordersB.items).toHaveLength(0);
+
+      const custsB = await withActorTx(
+        ACTOR_B,
+        (c) => searchWorkspaceCustomers(c, WORKSPACE_B, 'Gupta', null, 25),
+        singleConnPool,
+      );
+      expect(custsB.items).toHaveLength(0);
+
+      // Actor B attempting to preview with Actor A's customer/product IDs fails
+      const crossPreview = await withActorTx(
+        ACTOR_B,
+        (c) =>
+          buildOrderPreview(
+            c,
+            {
+              actorId: ACTOR_B,
+              workspaceId: WORKSPACE_B,
+              input: {
+                draftId: crypto.randomUUID(),
+                customerId: SHARMA_ID,
+                discountRequest: 'none',
+                deliveryDate: null,
+                deliveryTimeText: null,
+                deliveryAddress: null,
+                notes: null,
+                lines: [{ clientLineId: 'l1', productId: COLA_ID, quantity: 1 }],
+              },
+              signingOverride: SIGNING,
+            },
+          ),
+        singleConnPool,
+      );
+      expect(crossPreview.valid).toBe(false);
+
+      // Same pooled connection reused with unset actor: 0 visible rows
+      const unsetProds = await withActorTx(
+        null,
+        (c) => searchWorkspaceProducts(c, WORKSPACE_A, '', null, 25),
+        singleConnPool,
+      );
+      expect(unsetProds.items).toHaveLength(0);
+    } finally {
+      await singleConnPool.end();
+    }
+  });
+
+  it('maintains stock reconciliation invariant opening_qty + sum(delta) = on_hand', async () => {
+    const preview = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: SHARMA_ID,
+              discountRequest: 'usual',
+              deliveryDate: '2026-11-29',
+              deliveryTimeText: 'before 10 AM',
+              deliveryAddress: '14 Park Road',
+              notes: null,
+              lines: [
+                { clientLineId: 'l1', productId: COLA_ID, quantity: 2 },
+                { clientLineId: 'l2', productId: SOAP_ID, quantity: 3 },
+              ],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+
+    await withActorTx(
+      ACTOR_A,
+      (c) =>
+        confirmOrderTransaction(c, {
+          token: preview.token!,
+          actorId: ACTOR_A,
+          workspaceId: WORKSPACE_A,
+          signingOverride: SIGNING,
+        }),
+      runtimePool,
+    );
+
+    const reconRes = await adminPool.query<{
+      sku: string;
+      opening_qty: number;
+      on_hand: number;
+      movement_sum: string;
+    }>(
+      `SELECT p.sku, s.opening_qty, s.on_hand,
+              COALESCE(SUM(sm.delta), 0)::text AS movement_sum
+       FROM orderflow.stock s
+       JOIN orderflow.products p ON p.workspace_id = s.workspace_id AND p.id = s.product_id
+       LEFT JOIN orderflow.stock_movements sm
+         ON sm.workspace_id = s.workspace_id AND sm.product_id = s.product_id
+       WHERE s.workspace_id = $1
+       GROUP BY p.sku, s.opening_qty, s.on_hand`,
+      [WORKSPACE_A],
+    );
+
+    for (const row of reconRes.rows) {
+      expect(row.opening_qty + Number(row.movement_sum)).toBe(row.on_hand);
+    }
+  });
+});
