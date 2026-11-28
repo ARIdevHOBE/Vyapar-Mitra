@@ -1,6 +1,6 @@
 # VyaparVaani (OrderFlow) — Persistent Project Memory
 
-Last updated: 2026-11-28T14:02+05:30
+Last updated: 2026-11-28T14:13+05:30
 
 ## 1. Project Overview
 - **Product Name:** VyaparVaani / OrderFlow ("Speak an Order. Run a Business.")
@@ -32,14 +32,16 @@ Last updated: 2026-11-28T14:02+05:30
     - Updated `.gitignore` (excludes `node_modules/`, `.next/`, `*.tsbuildinfo`, `next-env.d.ts`, `.env*` except `!.env.example`, test reports, logs) and created `.dockerignore`.
     - Added `Dockerfile` (multi-stage `node:22-alpine` with `NEXT_OUTPUT_STANDALONE=1`), `docker-compose.yml` (`postgres:16-alpine` `db` + `app` on port `3000`), and `scripts/docker-init.mjs` (idempotent local auth stub, migrations, and Stage A fixture seeding without external credentials).
     - Added credential-free local demo fallback in `src/lib/env.ts`, `src/lib/auth.ts`, `src/app/signin/page.tsx`, and `src/components/AppShell.tsx` when `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` are absent (no `.env` required to open `/` or `/orders/new`).
-    - Initialized local Git repository (`main` branch) and pushed to `https://github.com/ARIdevHOBE/Vyapar-Mitra.git` (`8ae819c..3a6630b`); tracked repository size is ~184 KiB (well under 10 MB), with 10,012 lines of original code in `src/`, `db/`, `scripts/`, and `tests/`.
+    - Updated `README.md` with Docker Compose quick-start (credential-free), optional Supabase/Gemini env guide, Wispr Flow workflow walkthrough, and verification commands.
+    - Added `tests/unit/demo-fallback.test.ts` (4 tests) verifying credential-free Supabase fallback, local demo signing secret fallback, short-secret rejection, and graceful `PROVIDER_UNAVAILABLE` when `GEMINI_API_KEY` is missing.
+    - Initialized local Git repository (`main` branch) and pushed to `https://github.com/ARIdevHOBE/Vyapar-Mitra.git`; tracked repository size is ~192 KiB (well under 10 MB), with 10,000+ lines of original code in `src/`, `db/`, `scripts/`, and `tests/`.
   - **Live App Server:** Running on `http://localhost:3000` (production build).
 
 ## 4. Testing & Verification Status
 - `npm run typecheck` (`tsc --noEmit`): **PASS**
-- `npm run test:unit` (`vitest run tests/unit tests/extraction`): **PASS** (5 files, 26 tests)
+- `npm run test:unit` (`vitest run tests/unit tests/extraction`): **PASS** (6 files, 30 tests)
 - `npx next build --webpack`: **PASS** (15 routes built; note: `next build` with Turbopack hits Windows sandbox NTFS junction `EPERM` on `.next/node_modules/pg-*`, while webpack build and Linux Docker standalone build succeed)
-- Docker Compose live container verification: **NOT RUN HERE** (`docker` CLI is not installed in this Windows environment; `Dockerfile` and `docker-compose.yml` must be verified on a Docker-enabled host)
+- Docker Compose live container verification: **BLOCKED ON THIS HOST** (`docker` / `podman` CLI not installed on this Windows machine; `Dockerfile`, `docker-compose.yml`, and `scripts/docker-init.mjs` must be executed on a Docker-enabled host)
 - Live Gemini multilingual smoke (`scripts/smoke-extract.ts` with `gemini-3.5-flash-lite`): **PASS** (English `2157 ms`, Hindi Devanagari `1702 ms`, Hinglish `2032 ms`)
 - `npm run test:db` (`tests/db/postgres-integration.test.ts` against Supabase): **PASS** (8/8 tests: concurrent last-stock oversell barrier, simultaneous same-draft replay 201/200, changed-content 409 conflict, stale price 409, mid-tx rollback, expired fresh 410 vs expired committed replay 200, tenant isolation & shared-pool `app.actor_id` clearing, reconciliation invariant)
 - `npm run test:e2e` (`tests/e2e/orderflow.spec.ts` against live Next.js + Supabase + Gemini): **PASS** (3/3 tests: unauthenticated redirect, invalid credentials error, 320px reflow + timeout recovery + out-of-order extraction race + Coke 750 collision + ₹161.50 confirmation + reload + clipboard-denial fallback)
