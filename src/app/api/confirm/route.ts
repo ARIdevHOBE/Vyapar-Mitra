@@ -4,6 +4,7 @@ import { requireSessionUser, resolveActorWorkspaceInTx } from '@/lib/auth';
 import { withActorTx } from '@/lib/db';
 import { AppError, createRequestId, toErrorResponseBody } from '@/lib/errors';
 import { confirmOrderTransaction } from '@/lib/orders/confirm';
+import { invalidateWorkspaceCatalogCache } from '@/lib/orders/catalog';
 import { assertSameOrigin, privateJsonResponse } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
@@ -35,12 +36,15 @@ export async function POST(request: NextRequest) {
 
     const result = await withActorTx(session.userId, async (client) => {
       const actor = await resolveActorWorkspaceInTx(client, session.userId, session.email);
-      return confirmOrderTransaction(client, {
+      const confirmed = await confirmOrderTransaction(client, {
         token: parsed.data.token,
         actorId: actor.userId,
         workspaceId: actor.workspaceId,
       });
+      return { ...confirmed, workspaceId: actor.workspaceId };
     });
+
+    invalidateWorkspaceCatalogCache(result.workspaceId);
 
     return privateJsonResponse(
       {

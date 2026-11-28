@@ -4,6 +4,10 @@ import {
   parseDeliveryTimeText,
 } from '@/lib/dates';
 import { isUnitCompatible, normalizeLookupKey, parseQuantityText } from '@/lib/normalize';
+import type {
+  LocalExtractionDiagnostics,
+  LocalLineDiagnostics,
+} from './local/extractor-engine';
 import type { ExtractionLine, ExtractionResult } from './schema';
 import { trigramSimilarity } from './trigram';
 
@@ -37,6 +41,8 @@ export interface CustomerResolution {
   status: 'resolved' | 'ambiguous' | 'unresolved';
   customer: CustomerRecord | null;
   candidates: CustomerRecord[];
+  confidenceScore?: number;
+  decision?: 'auto' | 'confirm' | 'unresolved';
   issueMessage?: string;
 }
 
@@ -68,6 +74,8 @@ export interface ProposedDraftLine {
   unitPricePaise: string | null;
   onHand: number | null;
   quantity: number | null;
+  confidenceScore?: number;
+  matchDecision?: 'auto' | 'confirm' | 'unresolved';
   candidates: ProductCandidate[];
   issues: LineIssue[];
 }
@@ -291,17 +299,42 @@ export function resolveProductFromRecords(
   };
 }
 
+function mapLocalProductMatch(diag: LocalLineDiagnostics): ProductResolution {
+  const pm = diag.productMatch;
+  const matchTypeMap = {
+    exact_sku: 'exact_sku',
+    exact_name: 'exact_name',
+    exact_alias: 'exact_alias',
+    variant_token: 'trigram',
+    fuzzy_phonetic: 'trigram',
+  } as const;
+
+  return {
+    status: pm.status,
+    product: pm.decision === 'auto' ? pm.product : null,
+    candidates: pm.candidates.map((c) => ({
+      product: c.product,
+      score: c.score / 100,
+      matchType: matchTypeMap[c.matchSignal],
+    })),
+    issueMessage: pm.issueMessage,
+  };
+}
+
 function buildLineProposal(
   clientLineId: string,
   extracted: ExtractionLine,
   products: ReadonlyArray<ProductRecord>,
   fallback?: { quantity: number | null; unitText: string | null },
+  localLineDiag?: LocalLineDiagnostics,
 ): ProposedDraftLine {
-  const prodRes = resolveProductFromRecords(
-    extracted.productText,
-    extracted.variantText,
-    products,
-  );
+  const prodRes = localLineDiag
+    ? mapLocalProductMatch(localLineDiag)
+    : resolveProductFromRecords(
+        extracted.productText,
+        extracted.variantText,
+        products,
+      );
 
   const effectiveUnitText =
     extracted.unitText ?? (extracted.operation === 'replace' ? fallback?.unitText ?? null : null);
@@ -313,6 +346,15 @@ function buildLineProposal(
     const qRes = parseQuantityText(extracted.quantityText, effectiveUnitText);
     if (qRes.ok) {
       parsedQty = qRes.quantity;
+    } else if (
+      localLineDiag?.quantityNumeric !== null &&
+      localLineDiag?.quantityNumeric !== undefined &&
+      localLineDiag.quantityIssueReason === 'fraction_or_decimal'
+    ) {
+      qtyIssues.push({
+        code: 'INVALID_QUANTITY',
+        message: `Fractional quantity (${localLineDiag.quantityNumeric}) requires a whole number in ${prodRes.product?.sellUnit ?? 'selling units'}.`,
+      });
     } else {
       qtyIssues.push({ code: 'INVALID_QUANTITY', message: qRes.message });
     }
@@ -375,6 +417,12 @@ function buildLineProposal(
     unitPricePaise: product?.unitPricePaise ?? null,
     onHand: product?.onHand ?? null,
     quantity: parsedQty,
+    ...(localLineDiag
+      ? {
+          confidenceScore: localLineDiag.productMatch.score,
+          matchDecision: localLineDiag.productMatch.decision,
+        }
+      : {}),
     candidates: prodRes.candidates,
     issues,
   };
@@ -400,6 +448,7 @@ export function applyExtractionToDraft(params: {
   anchorIsoDate: string;
   customers: ReadonlyArray<CustomerRecord>;
   products: ReadonlyArray<ProductRecord>;
+  localDiagnostics?: LocalExtractionDiagnostics;
   existingDraft?: {
     customerId: string | null;
     lines: ProposedDraftLine[];
@@ -412,8 +461,16 @@ export function applyExtractionToDraft(params: {
   };
   activeRowIndex?: number | null;
 }): AppliedExtractionDraft {
-  const { extraction, submittedText, anchorIsoDate, customers, products, existingDraft, activeRowIndex } =
-    params;
+  const {
+    extraction,
+    submittedText,
+    anchorIsoDate,
+    customers,
+    products,
+    localDiagnostics,
+    existingDraft,
+    activeRowIndex,
+  } = params;
 
   const basketIssues: BasketIssue[] = [];
 
@@ -442,7 +499,30 @@ export function applyExtractionToDraft(params: {
 
   // Customer resolution (for amend without new customerText, preserve existing)
   let customerResolution: CustomerResolution | null = null;
-  if (extraction.customerText) {
+  if (localDiagnostics?.dealerMatch) {
+    const dm = localDiagnostics.dealerMatch;
+    customerResolution = {
+      status: dm.status,
+      customer: dm.decision === 'auto' ? dm.customer : null,
+      candidates: dm.candidates.map((c) => c.customer),
+      confidenceScore: dm.score,
+      decision: dm.decision,
+      issueMessage: dm.issueMessage,
+    };
+    if (customerResolution.status === 'ambiguous') {
+      basketIssues.push({
+        code: 'AMBIGUOUS_CUSTOMER',
+        field: 'customer',
+        message: customerResolution.issueMessage ?? 'Select customer locality.',
+      });
+    } else if (customerResolution.status === 'unresolved' || dm.decision === 'confirm') {
+      basketIssues.push({
+        code: 'UNKNOWN_CUSTOMER',
+        field: 'customer',
+        message: customerResolution.issueMessage ?? 'Confirm customer.',
+      });
+    }
+  } else if (extraction.customerText) {
     customerResolution = resolveCustomerFromRecords(extraction.customerText, customers);
     if (customerResolution.status === 'ambiguous') {
       basketIssues.push({
@@ -474,12 +554,28 @@ export function applyExtractionToDraft(params: {
   let lines: ProposedDraftLine[] = existingDraft ? [...existingDraft.lines] : [];
   if (extraction.intent === 'create' && !existingDraft) {
     lines = extraction.lines.map((line, idx) =>
-      buildLineProposal(`line-${idx + 1}`, line, products),
+      buildLineProposal(
+        `line-${idx + 1}`,
+        line,
+        products,
+        undefined,
+        localDiagnostics?.lines.find((l) => l.lineIndex === idx),
+      ),
     );
   } else {
-    for (const extLine of extraction.lines) {
+    for (let i = 0; i < extraction.lines.length; i += 1) {
+      const extLine = extraction.lines[i]!;
+      const lineDiag = localDiagnostics?.lines.find((l) => l.lineIndex === i);
       if (extLine.operation === 'add') {
-        lines.push(buildLineProposal(`line-${lines.length + 1}-${Date.now()}`, extLine, products));
+        lines.push(
+          buildLineProposal(
+            `line-${lines.length + 1}-${Date.now()}`,
+            extLine,
+            products,
+            undefined,
+            lineDiag,
+          ),
+        );
       } else if (extLine.operation === 'replace' || extLine.operation === 'remove') {
         const targetIdx =
           activeRowIndex !== null && activeRowIndex !== undefined
@@ -501,10 +597,16 @@ export function applyExtractionToDraft(params: {
           lines.splice(targetIdx, 1);
         } else {
           const prev = lines[targetIdx]!;
-          lines[targetIdx] = buildLineProposal(prev.clientLineId, extLine, products, {
-            quantity: prev.quantity,
-            unitText: prev.unitText ?? prev.sellUnit,
-          });
+          lines[targetIdx] = buildLineProposal(
+            prev.clientLineId,
+            extLine,
+            products,
+            {
+              quantity: prev.quantity,
+              unitText: prev.unitText ?? prev.sellUnit,
+            },
+            lineDiag,
+          );
         }
       }
     }

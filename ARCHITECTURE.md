@@ -6,13 +6,16 @@ flowchart LR
   Voice[Operator speaks] --> Flow[Installed Wispr Flow]
   Flow -->|inserts editable text| UI[Browser order form]
   UI -->|submitted text| API[Next.js handlers]
-  API -->|extract mentions only| Model[Gemini]
-  API --> Resolve[Resolver and preview]
+  API -->|key valid| Gemini[Gemini primary provider]
+  API -->|no key / fallback| Local[Local Intelligent Engine]
+  Gemini -.->|timeout / auth / 429 / network| Local
+  Gemini --> Resolve[Resolver and preview]
+  Local --> Resolve
   Resolve --> DB[(PostgreSQL)]
   UI -->|explicit confirmation| Commit[Confirmation service]
   Commit --> DB
   DB -->|saved snapshots| Output[History and print view]
-  Auth[Supabase Auth] -->|verified identity| API
+  Auth[Supabase Auth or Local Demo Operator] -->|verified identity| API
 ~~~
 
 ## Ownership and trust
@@ -21,7 +24,7 @@ flowchart LR
 | Capture | OS microphone permission, Flow account and its language settings | Browser consumes editable text. Text insertion alone cannot identify its origin. |
 | Web UI | Draft UUID, original utterance, selected row, proposed values and transient token | New edits immediately invalidate prior preview in the UI. Ignore out-of-order extraction responses using a per-tab revision. |
 | HTTP layer | Verified Auth user, origin, bounded inputs and request ID | Resolve membership server-side. Never trust a workspace or price supplied by a browser. |
-| Order Intelligence Engine | Validated mentions, unit normalization, candidate ranking and clarification | Give model only current utterance and minimal draft labels. Exclude catalogue prices, stock, unrelated customers and database credentials. |
+| Order Intelligence Engine | Validated mentions, unit normalization, candidate ranking and clarification | `extractOrderWithFallback` prioritizes Gemini when a non-placeholder key is configured, and falls back deterministically to the local engine (`normalizer.ts`, `similarity.ts`, `dealer-resolver.ts`, `product-resolver.ts`, `extractor-engine.ts`) using only active workspace DB records when keys are absent or Gemini fails. Excludes prices/credentials from LLM prompts. |
 | Preview service | Current customer and catalogue resolution, quote, issues, signing | Share pricing/validation routines with confirmation. MAC-sign a versioned canonical payload. Send over TLS and set private responses to no-store. |
 | Confirmation service | Single database transaction, reviewed digest comparison and movement ledger | Only path for creating orders and deducting stock. Has no model dependency. |
 | Presentation | Detail, print and copy from stored order snapshots | Reopening a document uses historical prices even after catalogue changes. |

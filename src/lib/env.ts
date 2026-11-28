@@ -25,9 +25,29 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
+const GEMINI_PLACEHOLDER_PATTERNS = [
+  /^your[_-]?/i,
+  /replace[_-]?me/i,
+  /placeholder/i,
+  /changeme/i,
+  /^dummy/i,
+  /^example/i,
+  /^fake/i,
+  /^test[_-]?key/i,
+  /^gemini[_-]?api[_-]?key/i,
+  /^<.*>$/,
+];
+
+export function isGeminiConfigured(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+  if (apiKey.length < 12) return false;
+  if (/^(none|null|undefined|empty|na|n\/a)$/i.test(apiKey)) return false;
+  return !GEMINI_PLACEHOLDER_PATTERNS.some((re) => re.test(apiKey));
+}
+
 export function getGeminiConfig(): { apiKey: string; model: string } {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || !isGeminiConfigured()) {
     throw new Error('GEMINI_API_KEY is not configured.');
   }
   const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash';

@@ -1,6 +1,6 @@
 import dns from 'node:dns';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { getGeminiConfig } from '@/lib/env';
+import { getGeminiConfig, isGeminiConfigured } from '@/lib/env';
 import { AppError } from '@/lib/errors';
 import {
   ExtractionResultSchema,
@@ -8,6 +8,11 @@ import {
   validateExtractionGrounding,
   type ExtractionResult,
 } from './schema';
+import {
+  runLocalExtraction,
+  type LocalExtractionDiagnostics,
+} from './local/extractor-engine';
+import type { CustomerRecord, ProductRecord } from './resolver';
 
 export const EXTRACTION_TIMEOUT_MS = 12_000;
 export const MAX_OUTPUT_TOKENS = 2_048;
@@ -24,12 +29,18 @@ export interface ExtractDraftContext {
   }>;
 }
 
+export type ExtractionProviderKind = 'gemini' | 'local';
+
 export interface ExtractorOutcome {
   extraction: ExtractionResult;
   model: string;
   elapsedMs: number;
   inputTokens: number;
   outputTokens: number;
+  providerUsed?: ExtractionProviderKind;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
+  localDiagnostics?: LocalExtractionDiagnostics;
 }
 
 export interface ModelProvider {
@@ -111,6 +122,8 @@ export function createGeminiProvider(): ModelProvider {
     },
   };
 }
+
+const rawErrorReasons = new WeakMap<object, string>();
 
 /**
  * Executes one schema-constrained, grounded extraction call with 12s timeout.
@@ -198,12 +211,100 @@ export async function runExtraction(
         'Order extraction timed out. Retry or fill fields manually.',
       );
     }
-    throw new AppError(
-      503,
-      'PROVIDER_UNAVAILABLE',
-      'Order extraction service is temporarily unavailable. Use manual selection or retry.',
-    );
+    throw (() => {
+      const appErr = new AppError(
+        503,
+        'PROVIDER_UNAVAILABLE',
+        'Order extraction service is temporarily unavailable. Use manual selection or retry.',
+      );
+      if (err instanceof Error) {
+        rawErrorReasons.set(appErr, err.message);
+      }
+      return appErr;
+    })();
   } finally {
     clearTimeout(timer);
   }
+}
+
+function classifyGeminiFailure(err: unknown): string {
+  if (err instanceof AppError) {
+    if (err.code === 'EXTRACTION_TIMEOUT') return 'gemini_timeout';
+    if (err.code === 'EXTRACTION_INVALID') return 'gemini_invalid_output';
+    const rawMsg = rawErrorReasons.get(err) ?? '';
+    if (/429|rate.?limit|quota|resource.?exhausted/i.test(rawMsg)) return 'gemini_rate_limit';
+    if (/401|403|api.?key|unauth|permission|invalid.?key/i.test(rawMsg)) return 'gemini_auth_error';
+    if (/fetch|network|econn|enotfound|etimedout|socket|offline/i.test(rawMsg)) {
+      return 'gemini_network_error';
+    }
+    return 'gemini_unavailable';
+  }
+  const msg = err instanceof Error ? err.message : '';
+  if (/abort|timed out|timeout/i.test(msg)) return 'gemini_timeout';
+  if (/429|rate.?limit|quota|resource.?exhausted/i.test(msg)) return 'gemini_rate_limit';
+  if (/401|403|api.?key|unauth|permission|invalid.?key/i.test(msg)) return 'gemini_auth_error';
+  if (/fetch|network|econn|enotfound|etimedout|socket|offline/i.test(msg)) {
+    return 'gemini_network_error';
+  }
+  return 'gemini_unavailable';
+}
+
+export interface ExtractWithFallbackParams {
+  text: string;
+  customers: ReadonlyArray<CustomerRecord>;
+  products: ReadonlyArray<ProductRecord>;
+  context?: ExtractDraftContext;
+  geminiProvider?: ModelProvider;
+  timeoutMs?: number;
+}
+
+/**
+ * Primary extraction orchestrator:
+ * 1. If a valid Gemini API key is configured (or a custom Gemini provider is injected), tries Gemini first.
+ * 2. If the Gemini key is missing/empty/placeholder, runs the deterministic local engine directly with zero external requests.
+ * 3. If Gemini fails (auth error, network error, rate limit, timeout, invalid response, unavailability), gracefully falls back to the local engine.
+ */
+export async function extractOrderWithFallback(
+  params: ExtractWithFallbackParams,
+): Promise<ExtractorOutcome> {
+  const { text, customers, products, context, geminiProvider, timeoutMs } = params;
+  const startedAt = Date.now();
+  const hasKey = isGeminiConfigured();
+
+  if (hasKey || geminiProvider) {
+    try {
+      const geminiOutcome = await runExtraction(text, context, geminiProvider, timeoutMs);
+      return {
+        ...geminiOutcome,
+        providerUsed: 'gemini',
+        fallbackUsed: false,
+      };
+    } catch (err) {
+      const reason = classifyGeminiFailure(err);
+      const local = runLocalExtraction({ text, customers, products, context });
+      return {
+        extraction: local.extraction,
+        model: 'local-deterministic-v1',
+        elapsedMs: Date.now() - startedAt,
+        inputTokens: 0,
+        outputTokens: 0,
+        providerUsed: 'local',
+        fallbackUsed: true,
+        fallbackReason: reason,
+        localDiagnostics: local.diagnostics,
+      };
+    }
+  }
+
+  const local = runLocalExtraction({ text, customers, products, context });
+  return {
+    extraction: local.extraction,
+    model: 'local-deterministic-v1',
+    elapsedMs: local.diagnostics.elapsedMs,
+    inputTokens: 0,
+    outputTokens: 0,
+    providerUsed: 'local',
+    fallbackUsed: false,
+    localDiagnostics: local.diagnostics,
+  };
 }

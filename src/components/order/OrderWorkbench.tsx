@@ -44,6 +44,14 @@ const SAMPLE_UTTERANCES = [
   },
 ];
 
+interface ExtractionMetaBanner {
+  providerUsed: 'gemini' | 'local';
+  fallbackUsed: boolean;
+  fallbackReason: string | null;
+  model: string;
+  elapsedMs: number;
+}
+
 function WarningTriangle() {
   return (
     <svg
@@ -102,6 +110,8 @@ export function OrderWorkbench({
   const [notes, setNotes] = useState<string>('');
   const [discountRequest, setDiscountRequest] = useState<'none' | 'usual' | 'other'>('none');
   const [basketIssues, setBasketIssues] = useState<BasketIssue[]>([]);
+  const [extractionMeta, setExtractionMeta] = useState<ExtractionMetaBanner | null>(null);
+  const [customerConfidence, setCustomerConfidence] = useState<number | null>(null);
 
   // Server preview + confirm state
   const [preview, setPreview] = useState<PreviewResult | null>(null);
@@ -263,8 +273,14 @@ export function OrderWorkbench({
     runServerPreview,
   ]);
 
-  function applyServerDraftToState(applied: AppliedExtractionDraft) {
+  function applyServerDraftToState(
+    applied: AppliedExtractionDraft,
+    meta?: ExtractionMetaBanner | null,
+  ) {
     setBasketIssues(applied.basketIssues);
+    if (meta !== undefined) {
+      setExtractionMeta(meta);
+    }
     if (applied.unsupported) {
       setCaptureError(applied.unsupportedReason ?? 'Unsupported command.');
       return;
@@ -273,9 +289,11 @@ export function OrderWorkbench({
     if (applied.customerResolution?.customer) {
       const c = applied.customerResolution.customer;
       setSelectedCustomerId(c.id);
+      setCustomerConfidence(applied.customerResolution.confidenceScore ?? null);
       setDeliveryAddress(applied.deliveryAddress ?? c.defaultAddress ?? '');
     } else if (applied.customerResolution) {
       setSelectedCustomerId(null);
+      setCustomerConfidence(applied.customerResolution.confidenceScore ?? null);
       if (applied.customerResolution.candidates.length > 0) {
         setCustomerCandidates((prev) => {
           const map = new Map(prev.map((x) => [x.id, x]));
@@ -335,6 +353,7 @@ export function OrderWorkbench({
 
       const data = (await res.json()) as {
         draft?: AppliedExtractionDraft;
+        meta?: ExtractionMetaBanner;
         error?: { message?: string };
       };
 
@@ -352,7 +371,7 @@ export function OrderWorkbench({
         return;
       }
 
-      applyServerDraftToState(data.draft);
+      applyServerDraftToState(data.draft, data.meta ?? null);
       setStage('review');
     } catch {
       if (reqRev === extractRevisionRef.current) {
@@ -436,6 +455,7 @@ export function OrderWorkbench({
 
       const data = (await res.json()) as {
         draft?: AppliedExtractionDraft;
+        meta?: ExtractionMetaBanner;
         error?: { message?: string };
       };
 
@@ -451,7 +471,7 @@ export function OrderWorkbench({
         return;
       }
 
-      applyServerDraftToState(data.draft);
+      applyServerDraftToState(data.draft, data.meta ?? null);
       setCorrectionText('');
       setActiveCorrectionIndex(null);
     } catch {
@@ -601,6 +621,8 @@ export function OrderWorkbench({
     setNotes('');
     setDiscountRequest('none');
     setBasketIssues([]);
+    setExtractionMeta(null);
+    setCustomerConfidence(null);
     setPreview(null);
     setConfirmError(null);
     setLastConfirmToken(null);
@@ -966,9 +988,28 @@ export function OrderWorkbench({
       {/* Review & Clarification Workbench */}
       {inReview && (
         <section aria-labelledby="review-heading" className="stack-24">
-          <h2 id="review-heading" className="section-title" style={{ margin: 0 }}>
-            Review order
-          </h2>
+          <div className="row-wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <h2 id="review-heading" className="section-title" style={{ margin: 0 }}>
+              Review order
+            </h2>
+            {extractionMeta && (
+              <span
+                className="badge"
+                data-testid="extraction-provider-badge"
+                title={
+                  extractionMeta.fallbackReason
+                    ? `Model: ${extractionMeta.model} (${extractionMeta.fallbackReason})`
+                    : `Model: ${extractionMeta.model}`
+                }
+              >
+                {extractionMeta.providerUsed === 'gemini'
+                  ? `AI · Gemini (${extractionMeta.elapsedMs} ms)`
+                  : extractionMeta.fallbackUsed
+                    ? `Local fallback engine (${extractionMeta.elapsedMs} ms)`
+                    : `Local engine (${extractionMeta.elapsedMs} ms)`}
+              </span>
+            )}
+          </div>
 
           {/* Issue Summary Banner */}
           {blockingIssues.length > 0 && (
@@ -1104,6 +1145,11 @@ export function OrderWorkbench({
                         </div>
                         <div className="row-wrap" style={{ gap: '8px', marginTop: '4px' }}>
                           {displaySku && <span className="badge">{displaySku}</span>}
+                          {line.confidenceScore !== undefined && line.productId && (
+                            <span className="badge" style={{ fontSize: '12px' }}>
+                              Match {line.confidenceScore}%
+                            </span>
+                          )}
                           {line.variantLabel && (
                             <span className="muted-text" style={{ fontSize: '13px' }}>
                               {line.variantLabel}
@@ -1353,8 +1399,15 @@ export function OrderWorkbench({
 
                 {selectedCustomer ? (
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: '18px' }}>
-                      {selectedCustomer.name}
+                    <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                      <div style={{ fontWeight: 700, fontSize: '18px' }}>
+                        {selectedCustomer.name}
+                      </div>
+                      {customerConfidence !== null && (
+                        <span className="badge" style={{ fontSize: '12px' }}>
+                          Match {customerConfidence}%
+                        </span>
+                      )}
                     </div>
                     <div className="muted-text">{selectedCustomer.locality}</div>
                     <div className="muted-text" style={{ fontSize: '13px', marginTop: '4px' }}>

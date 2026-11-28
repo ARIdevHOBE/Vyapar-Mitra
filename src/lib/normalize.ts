@@ -91,6 +91,7 @@ const NUMBER_WORDS: Record<string, number> = {
   eighty: 80,
   ninety: 90,
   hundred: 100,
+  thousand: 1000,
   // Hindi Devanagari
   'एक': 1,
   'दो': 2,
@@ -116,15 +117,23 @@ const NUMBER_WORDS: Record<string, number> = {
   'अठारह': 18,
   'उन्नीस': 19,
   'बीस': 20,
+  'इक्कीस': 21,
+  'बाईस': 22,
+  'तेईस': 23,
+  'चौबीस': 24,
   'पच्चीस': 25,
   'तीस': 30,
+  'पैंतीस': 35,
   'चालीस': 40,
+  'पैंतालीस': 45,
   'पचास': 50,
   'साठ': 60,
   'सत्तर': 70,
   'अस्सी': 80,
   'नब्बे': 90,
   'सौ': 100,
+  'हज़ार': 1000,
+  'हजार': 1000,
   // Hinglish (Latin)
   ek: 1,
   ik: 1,
@@ -156,12 +165,18 @@ const NUMBER_WORDS: Record<string, number> = {
   unnis: 19,
   bees: 20,
   bis: 20,
+  ikkees: 21,
+  baees: 22,
+  teees: 23,
+  chaubees: 24,
   pachis: 25,
   pachchis: 25,
   tees: 30,
   tis: 30,
+  paintees: 35,
   chalis: 40,
   chaalis: 40,
+  paintalis: 45,
   pachaas: 50,
   pachas: 50,
   saath: 60,
@@ -170,6 +185,8 @@ const NUMBER_WORDS: Record<string, number> = {
   assi: 80,
   nabbe: 90,
   sau: 100,
+  hazaar: 1000,
+  hazar: 1000,
 };
 
 const TENS_WORDS = new Set([
@@ -243,13 +260,18 @@ const UNIT_SYNONYMS: Record<string, string> = {
   nag: 'piece',
   'नग': 'piece',
   'पीस': 'piece',
+  unit: 'unit',
+  units: 'unit',
 
   bag: 'bag',
   bags: 'bag',
   bori: 'bag',
   boris: 'bag',
+  katta: 'bag',
+  thaila: 'bag',
   'बोरी': 'bag',
   'थैला': 'bag',
+  'कट्टा': 'bag',
 
   kg: 'kg',
   kgs: 'kg',
@@ -258,6 +280,30 @@ const UNIT_SYNONYMS: Record<string, string> = {
   kilogram: 'kg',
   kilograms: 'kg',
   'किलो': 'kg',
+  'किलोग्राम': 'kg',
+
+  g: 'g',
+  gm: 'g',
+  gms: 'g',
+  gram: 'g',
+  grams: 'g',
+  'ग्राम': 'g',
+
+  l: 'l',
+  ltr: 'l',
+  ltrs: 'l',
+  litre: 'l',
+  litres: 'l',
+  liter: 'l',
+  liters: 'l',
+  'लीटर': 'l',
+
+  ml: 'ml',
+  millilitre: 'ml',
+  millilitres: 'ml',
+  milliliter: 'ml',
+  milliliters: 'ml',
+  'मिलीलीटर': 'ml',
 
   box: 'box',
   boxes: 'box',
@@ -268,6 +314,12 @@ const UNIT_SYNONYMS: Record<string, string> = {
   carton: 'carton',
   cartons: 'carton',
   ctn: 'carton',
+  ctns: 'carton',
+  case: 'case',
+  cases: 'case',
+  bundle: 'bundle',
+  bundles: 'bundle',
+  'बंडल': 'bundle',
 };
 
 export type QuantityParseResult =
@@ -334,6 +386,27 @@ export function parseQuantityText(
   const hasDozenInUnit = unitNorm !== '' && DOZEN_TOKENS.has(unitNorm);
   const isDozen = hasDozenInQty || hasDozenInUnit;
 
+  // Support exact half/dedh/dhai dozen -> integer pieces when unit is dozen
+  if (isDozen && tokens.length === 1) {
+    const t0 = tokens[0]!;
+    const fracDozenMap: Record<string, number> = {
+      aadha: 0.5,
+      adha: 0.5,
+      half: 0.5,
+      'आधा': 0.5,
+      dedh: 1.5,
+      'डेढ़': 1.5,
+      dhai: 2.5,
+      'ढाई': 2.5,
+    };
+    if (fracDozenMap[t0] !== undefined) {
+      const pieces = fracDozenMap[t0]! * 12;
+      if (Number.isInteger(pieces) && pieces >= 1 && pieces <= 9999) {
+        return { ok: true, quantity: pieces, isDozen: true };
+      }
+    }
+  }
+
   for (const tok of tokens) {
     if (REJECTED_QUANTITY_TOKENS.includes(tok)) {
       return {
@@ -361,6 +434,13 @@ export function parseQuantityText(
     const [t1, t2] = tokens;
     if (t1 && t2 && TENS_WORDS.has(t1) && ONES_WORDS.has(t2)) {
       baseQty = NUMBER_WORDS[t1]! + NUMBER_WORDS[t2]!;
+    } else if (
+      t1 &&
+      t2 &&
+      NUMBER_WORDS[t1] !== undefined &&
+      (t2 === 'hundred' || t2 === 'sau' || t2 === 'सौ' || t2 === 'thousand' || t2 === 'hazaar' || t2 === 'hazar' || t2 === 'हज़ार' || t2 === 'हजार')
+    ) {
+      baseQty = NUMBER_WORDS[t1]! * NUMBER_WORDS[t2]!;
     }
   }
 

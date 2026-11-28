@@ -3,9 +3,13 @@ import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { getPgSslConfig, withActorTx } from '@/lib/db';
 import { AppError } from '@/lib/errors';
+import { extractOrderWithFallback } from '@/lib/intelligence/extractor';
+import { applyExtractionToDraft } from '@/lib/intelligence/resolver';
 import { confirmOrderTransaction } from '@/lib/orders/confirm';
 import { buildOrderPreview } from '@/lib/orders/preview';
 import {
+  getCachedWorkspaceCatalog,
+  invalidateWorkspaceCatalogCache,
   listWorkspaceOrders,
   searchWorkspaceCustomers,
   searchWorkspaceProducts,
@@ -678,6 +682,154 @@ describeDb('PostgreSQL transactional, RLS, and concurrency invariants', () => {
 
     for (const row of reconRes.rows) {
       expect(row.opening_qty + Number(row.movement_sum)).toBe(row.on_hand);
+    }
+  });
+
+  it('runs local extraction against PostgreSQL catalog without Gemini and confirms order with exact stock deduction', async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    invalidateWorkspaceCatalogCache();
+
+    try {
+      const { customers, products } = await withActorTx(
+        ACTOR_A,
+        (c) => getCachedWorkspaceCatalog(c, WORKSPACE_A, ACTOR_A, 5000),
+        runtimePool,
+      );
+
+      const outcome = await extractOrderWithFallback({
+        text: 'Sharma Traders, two bottles of Coke 750 and three packs of neem sabun. Usual discount.',
+        customers,
+        products,
+      });
+
+      expect(outcome.providerUsed).toBe('local');
+      expect(outcome.fallbackUsed).toBe(false);
+
+      const draft = applyExtractionToDraft({
+        extraction: outcome.extraction,
+        submittedText:
+          'Sharma Traders, two bottles of Coke 750 and three packs of neem sabun. Usual discount.',
+        anchorIsoDate: '2026-11-28',
+        customers,
+        products,
+        localDiagnostics: outcome.localDiagnostics,
+      });
+
+      expect(draft.customerResolution?.customer?.id).toBe(SHARMA_ID);
+      expect(draft.lines).toHaveLength(2);
+      // Coke 750 matches both Classic Cola & Zero Cola in DB -> requires operator disambiguation
+      expect(draft.lines[0]?.productId).toBeNull();
+      expect(draft.lines[0]?.issues.some((i) => i.code === 'AMBIGUOUS_PRODUCT')).toBe(true);
+      expect(draft.lines[1]?.productId).toBe(SOAP_ID);
+      expect(draft.lines[1]?.quantity).toBe(3);
+
+      // Operator picks Classic Cola 750 ml and runs preview -> confirm
+      const preview = await withActorTx(
+        ACTOR_A,
+        (c) =>
+          buildOrderPreview(
+            c,
+            {
+              actorId: ACTOR_A,
+              workspaceId: WORKSPACE_A,
+              input: {
+                draftId: crypto.randomUUID(),
+                customerId: SHARMA_ID,
+                discountRequest: 'usual',
+                deliveryDate: draft.deliveryDate,
+                deliveryTimeText: null,
+                deliveryAddress: '14 Park Road, Indore',
+                notes: null,
+                lines: [
+                  { clientLineId: 'l1', productId: COLA_ID, quantity: 2 },
+                  { clientLineId: 'l2', productId: SOAP_ID, quantity: 3 },
+                ],
+              },
+              signingOverride: SIGNING,
+            },
+          ),
+        runtimePool,
+      );
+
+      expect(preview.valid).toBe(true);
+      expect(preview.totalPaise).toBe('16150');
+
+      const confirm = await withActorTx(
+        ACTOR_A,
+        (c) =>
+          confirmOrderTransaction(c, {
+            token: preview.token!,
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            signingOverride: SIGNING,
+          }),
+        runtimePool,
+      );
+
+      expect(confirm.status).toBe(201);
+      expect(confirm.order.totalPaise).toBe('16150');
+    } finally {
+      invalidateWorkspaceCatalogCache();
+      if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+    }
+  });
+
+  it('prevents cross-tenant entity leakage in local engine when scoped by RLS actor', async () => {
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    invalidateWorkspaceCatalogCache();
+
+    try {
+      const { customers, products } = await withActorTx(
+        ACTOR_B,
+        (c) => getCachedWorkspaceCatalog(c, WORKSPACE_B, ACTOR_B, 5000),
+        runtimePool,
+      );
+
+      const outcome = await extractOrderWithFallback({
+        text: 'Sharma Traders, 2 bottles Classic Cola 750 ml and 3 packs Neem Soap 100 g',
+        customers,
+        products,
+      });
+
+      const draft = applyExtractionToDraft({
+        extraction: outcome.extraction,
+        submittedText: 'Sharma Traders, 2 bottles Classic Cola 750 ml and 3 packs Neem Soap 100 g',
+        anchorIsoDate: '2026-11-28',
+        customers,
+        products,
+        localDiagnostics: outcome.localDiagnostics,
+      });
+
+      // Workspace B has its own Sharma Traders (Station Road), COLA750 & SOAP100 (c222/d222), never Workspace A's IDs
+      expect(draft.customerResolution?.customer?.id).toBe('c2222222-2222-4222-8222-222222222201');
+      expect(draft.customerResolution?.customer?.id).not.toBe(SHARMA_ID);
+      expect(draft.customerResolution?.customer?.locality).toBe('Station Road');
+      expect(draft.lines[0]?.productId).toBe('d2222222-2222-4222-8222-222222222201');
+      expect(draft.lines[0]?.productId).not.toBe(COLA_ID);
+      expect(draft.lines[1]?.productId).toBe('d2222222-2222-4222-8222-222222222202');
+      expect(draft.lines[1]?.productId).not.toBe(SOAP_ID);
+
+      // Workspace A-only entities (Gupta Stores, Zero Cola 750 ml) never leak to Workspace B
+      const isolated = await extractOrderWithFallback({
+        text: 'Gupta Stores, 2 bottles Zero Cola 750 ml',
+        customers,
+        products,
+      });
+      const isolatedDraft = applyExtractionToDraft({
+        extraction: isolated.extraction,
+        submittedText: 'Gupta Stores, 2 bottles Zero Cola 750 ml',
+        anchorIsoDate: '2026-11-28',
+        customers,
+        products,
+        localDiagnostics: isolated.localDiagnostics,
+      });
+      expect(isolatedDraft.customerResolution?.customer ?? null).toBeNull();
+      expect(isolatedDraft.lines[0]?.productId).toBeNull();
+    } finally {
+      invalidateWorkspaceCatalogCache();
+      if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
     }
   });
 });

@@ -1,6 +1,6 @@
 # VyaparVaani (OrderFlow) — Persistent Project Memory
 
-Last updated: 2026-11-28T14:13+05:30
+Last updated: 2026-11-28T22:15+05:30
 
 ## 1. Project Overview
 - **Product Name:** VyaparVaani / OrderFlow ("Speak an Order. Run a Business.")
@@ -35,7 +35,8 @@ Last updated: 2026-11-28T14:13+05:30
     - Updated `README.md` with Docker Compose quick-start (credential-free), optional Supabase/Gemini env guide, Wispr Flow workflow walkthrough, and verification commands.
     - Added `tests/unit/demo-fallback.test.ts` (4 tests) verifying credential-free Supabase fallback, local demo signing secret fallback, short-secret rejection, and graceful `PROVIDER_UNAVAILABLE` when `GEMINI_API_KEY` is missing.
     - Initialized local Git repository (`main` branch) and pushed to `https://github.com/ARIdevHOBE/Vyapar-Mitra.git`; tracked repository size is ~192 KiB (well under 10 MB), with 10,000+ lines of original code in `src/`, `db/`, `scripts/`, and `tests/`.
-  - **Live App Server:** Running on `http://localhost:3000` (production build).
+  - **Documentation:** Created comprehensive `README.md` covering architecture, trust boundaries, pinned stack, repository structure, environment setup, Supabase/PostgreSQL & Gemini configuration, seeded fixtures, API/UI routes, testing commands, Stage A Wispr Flow rehearsal, and Render deployment.
+  - **Local Intelligence Engine — Phase 3 (Entity Resolution):** Implemented `src/lib/intelligence/local/similarity.ts` (Damerau-Levenshtein, phonetic Hinglish/English normalizer, consonant skeleton, token coverage, trigram), `dealer-resolver.ts`, and `product-resolver.ts` with 90+/70-89/<70 heuristic thresholds, margin checks, and generic/variant ambiguity protection. `npm run test:unit` passes 41/41 tests (8 files).
 
 ## 4. Testing & Verification Status
 - `npm run typecheck` (`tsc --noEmit`): **PASS**
@@ -49,9 +50,36 @@ Last updated: 2026-11-28T14:13+05:30
 - **Pending (Manual / Operator-Owned Gate):**
   - `OF-01` / Stage A Rehearsal (`PHASES.md` Rehearsal Script): Live Windows Chrome + installed Wispr Flow dictation into `Order instruction` and row correction field, A4 print preview check (`Ctrl+P`), and short screen capture with real Flow indicator.
 
-## 5. Issues / Blockers / Pending Work
+## 5. Local Engine Implementation Progress
+- **Phase 4 & 5 (Structured Extraction & Validation) — COMPLETE:**
+  - Implemented `src/lib/intelligence/local/extractor-engine.ts` (`runLocalExtraction`) handling metadata/delivery/priority/payment/packaging notes, cue-first + positional dealer detection, multi-item segmentation preserving product size numbers when quantity follows product, inline `nahi` corrections, amend-mode operations, unsupported intent detection, irrelevant noise rejection, and strict verbatim grounding (`validateExtractionGrounding`).
+  - Integrated confidence thresholds and decision metadata (`confidenceScore`, `decision`, `mapLocalProductMatch`, `localDiagnostics`) into `src/lib/intelligence/resolver.ts`.
+  - Verified with `npm run typecheck` (0 errors) and `npm run test:unit` (9 files, 48/48 tests passing).
+- **Phase 6 (Provider Selection, Fallback & Catalog Cache) — COMPLETE:**
+  - Added placeholder/empty key detection (`isGeminiConfigured()`) in `src/lib/env.ts`.
+  - Implemented `extractOrderWithFallback()` in `src/lib/intelligence/extractor.ts` prioritizing Gemini when validly configured and falling back cleanly to `runLocalExtraction` on missing/placeholder keys, auth errors, network errors, 429 rate limits, timeouts, and invalid/ungrounded outputs without throwing `PROVIDER_UNAVAILABLE` for missing keys.
+  - Added strictly `(actorUserId, workspaceId)`-scoped 5s catalog cache (`getCachedWorkspaceCatalog` / `invalidateWorkspaceCatalogCache`) in `src/lib/orders/catalog.ts`, invalidated in `src/app/api/confirm/route.ts`, and wired `extractOrderWithFallback` + `meta` telemetry into `src/app/api/extract/route.ts`.
+  - Updated `tests/unit/demo-fallback.test.ts` and added `tests/unit/provider-fallback.test.ts`; verified with `npm run typecheck` and `npm run test:unit` (10 files, 53/53 tests passing).
+- **Phase 7 (Frontend Provider & Confidence Integration) — COMPLETE:**
+  - Updated `src/components/order/OrderWorkbench.tsx` to preserve all valid resolved fields and display subtle extraction engine badges (`AI · Gemini` vs `Local engine` / `Local fallback engine` with latency) and match confidence badges (`Match X%`) alongside the existing Wispr Flow capture and ambiguity clarification controls.
+  - Verified with `npm run typecheck`, `npm run test:unit` (53/53), and `npx next build --webpack` (exit code 0).
+- **Phase 8 (Zero-Config Docker Configuration) — CONFIG VERIFIED (LIVE DAEMON BLOCKED ON THIS HOST):**
+  - Updated `docker-compose.yml` to enforce `DATABASE_RUNTIME_SET_ROLE: orderflow_runtime` and added an `app` container healthcheck against `GET /api/health`.
+  - Validated Compose schema cleanly via `docker compose config --quiet` (exit code 0). Live `docker compose up --build` could not be executed in this non-interactive session because Docker Desktop's Windows Linux engine pipe (`npipe:////./pipe/dockerDesktopLinuxEngine`) failed to start.
+- **Phase 9 (Full Testing & Quantitative Evaluation) — COMPLETE:**
+  - `npm run typecheck`: PASS (0 errors).
+  - `npm run test:unit`: PASS (10 files, 53/53 tests).
+  - `npm run test:db`: PASS (1 file, 10/10 PostgreSQL transactional/RLS/concurrency tests, including Local Engine end-to-end confirm and cross-tenant isolation).
+  - `npm run test:e2e` (Chromium against production `next start` with `GEMINI_API_KEY` set to placeholder -> strictly Local Engine): PASS (4/4 tests, including `orderflow.spec.ts` golden journey and `local-provider-ui.spec.ts` badge/confidence/preservation checks).
+  - `npx tsx scripts/eval-local-engine.ts` (20-case multilingual corpus, `GEMINI_API_KEY` unset): 20/20 (100.0%) dealer, 28/28 (100.0%) product, 28/28 (100.0%) qty, 28/28 (100.0%) unit, 20/20 (100.0%) full order accuracy, 0/16 (0.0%) incorrect dealer auto-select, 0/27 (0.0%) incorrect product auto-select, 10/20 (50.0%) clarification trigger rate, 16.66 ms avg / 32.79 ms max latency.
+  - Post-E2E `npm run db:reset && npm run db:verify`: PASS (`COLA750=30`, `SOAP100=50`, `ZERO750=12`).
+- **Phase 10 (Documentation & Judge Quickstart) — COMPLETE:**
+  - Created `EVALS.md` and `TEST_PLAN.md`, and updated `README.md`, `ARCHITECTURE.md`, and `MEMORY.md` with Docker zero-config setup, Gemini-to-Local fallback architecture, and measured verification metrics.
+  - Added prominent top-of-README **Judge Demo Check (Quick Start & Walkthrough)** instructions (zero-config Docker + optional local Node/Supabase setup + 5-minute step-by-step verification walkthrough), synced with `origin/main` (`5b6ce33`), and pushed the Local Intelligent Engine, tests, evaluations, and updated documentation to `main`.
+
+## 6. Issues / Blockers / Pending Work
 - Note: `GEMINI_MODEL` is set to `gemini-3.5-flash-lite` in `.env` because `gemini-3.5-flash` repeatedly exceeded the 12s timeout during live testing; this is reversible via `.env` once `gemini-3.5-flash` latency recovers.
 - Live Wispr Flow voice dictation requires manual microphone/OS interaction by the operator on Windows (`C:\Users\Aritra\AppData\Local\WisprFlow\Wispr Flow.exe` is installed and currently not running).
 
-## 6. Immediate Next Task
+## 7. Immediate Next Task
 - Operator opens `http://localhost:3000` in Chrome, signs in as `operator.a@orderflow.local`, launches Wispr Flow, executes the Stage A golden rehearsal script in `PHASES.md` / `TESTING.md` (`OF-01`–`OF-06` + A4 print preview), and verifies stock changes to `28` and `47` before Stage B planning.

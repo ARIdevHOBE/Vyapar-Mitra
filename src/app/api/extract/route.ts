@@ -4,13 +4,10 @@ import { requireSessionUser, resolveActorWorkspaceInTx } from '@/lib/auth';
 import { getKolkataDateString } from '@/lib/dates';
 import { withActorTx } from '@/lib/db';
 import { AppError, createRequestId, toErrorResponseBody } from '@/lib/errors';
-import { runExtraction } from '@/lib/intelligence/extractor';
+import { extractOrderWithFallback } from '@/lib/intelligence/extractor';
 import { applyExtractionToDraft, type ProposedDraftLine } from '@/lib/intelligence/resolver';
 import { validateUtteranceText } from '@/lib/normalize';
-import {
-  listActiveWorkspaceCustomers,
-  listActiveWorkspaceProducts,
-} from '@/lib/orders/catalog';
+import { getCachedWorkspaceCatalog } from '@/lib/orders/catalog';
 import { checkAndIncrementExtractionQuota } from '@/lib/orders/quota';
 import { assertSameOrigin, privateJsonResponse } from '@/lib/security';
 
@@ -68,11 +65,7 @@ export async function POST(request: NextRequest) {
     const { customers, products } = await withActorTx(session.userId, async (client) => {
       const actor = await resolveActorWorkspaceInTx(client, session.userId, session.email);
       await checkAndIncrementExtractionQuota(client, actor.workspaceId, actor.userId);
-      const [custs, prods] = await Promise.all([
-        listActiveWorkspaceCustomers(client, actor.workspaceId),
-        listActiveWorkspaceProducts(client, actor.workspaceId),
-      ]);
-      return { customers: custs, products: prods };
+      return getCachedWorkspaceCatalog(client, actor.workspaceId, actor.userId);
     });
 
     const existingLines = (parsedBody.data.existingDraft?.lines ?? []) as ProposedDraftLine[];
@@ -84,17 +77,22 @@ export async function POST(request: NextRequest) {
           `Row ${activeRowIndex + 1}`
         : null;
 
-    // 2. Call model outside open DB transaction so pool connections are never held across model latency.
-    const outcome = await runExtraction(textCheck.trimmed, {
-      activeRowIndex,
-      activeRowLabel,
-      existingCustomerName: parsedBody.data.existingDraft?.customerName ?? null,
-      existingLines: existingLines.map((l, idx) => ({
-        position: idx + 1,
-        label: l.name ?? l.productText,
-        quantity: l.quantity,
-        sellUnit: l.sellUnit,
-      })),
+    // 2. Call model/local extraction outside open DB transaction so pool connections are never held across model latency.
+    const outcome = await extractOrderWithFallback({
+      text: textCheck.trimmed,
+      customers,
+      products,
+      context: {
+        activeRowIndex,
+        activeRowLabel,
+        existingCustomerName: parsedBody.data.existingDraft?.customerName ?? null,
+        existingLines: existingLines.map((l, idx) => ({
+          position: idx + 1,
+          label: l.name ?? l.productText,
+          quantity: l.quantity,
+          sellUnit: l.sellUnit,
+        })),
+      },
     });
 
     // 3. Deterministic workspace resolution & date anchoring.
@@ -112,17 +110,21 @@ export async function POST(request: NextRequest) {
           }
         : undefined,
       activeRowIndex,
+      localDiagnostics: outcome.localDiagnostics,
     });
 
     const issueCount =
       applied.basketIssues.length +
       applied.lines.reduce((sum, l) => sum + l.issues.length, 0);
 
-    // Log ONLY metadata (no prompts, text, addresses, or tokens).
+    // Log ONLY metadata (no prompts, text, addresses, API keys, or tokens).
     console.info(
       JSON.stringify({
         event: 'extract_complete',
         requestId,
+        providerUsed: outcome.providerUsed ?? 'local',
+        fallbackUsed: Boolean(outcome.fallbackUsed),
+        fallbackReason: outcome.fallbackReason ?? null,
         model: outcome.model,
         elapsedMs: outcome.elapsedMs,
         totalMs: Date.now() - startedAt,
@@ -139,6 +141,14 @@ export async function POST(request: NextRequest) {
         anchorDate: anchorIsoDate,
         extraction: outcome.extraction,
         draft: applied,
+        meta: {
+          providerUsed: outcome.providerUsed ?? 'local',
+          fallbackUsed: Boolean(outcome.fallbackUsed),
+          fallbackReason: outcome.fallbackReason ?? null,
+          model: outcome.model,
+          elapsedMs: outcome.elapsedMs,
+          normalizedTranscript: outcome.localDiagnostics?.normalizedTranscript ?? null,
+        },
       },
       200,
       requestId,

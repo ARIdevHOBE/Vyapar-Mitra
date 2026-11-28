@@ -81,6 +81,71 @@ export async function listActiveWorkspaceProducts(
   }));
 }
 
+const DEFAULT_CATALOG_TTL_MS = 5_000;
+
+interface WorkspaceCatalogEntry {
+  workspaceId: string;
+  expiresAt: number;
+  customers: CustomerRecord[];
+  products: ProductRecord[];
+}
+
+const workspaceCatalogCache = new Map<string, WorkspaceCatalogEntry>();
+
+/**
+ * Returns active customers & products scoped strictly to (actorUserId, workspaceId),
+ * cached briefly in-memory to accelerate repeated local extraction runs.
+ */
+export async function getCachedWorkspaceCatalog(
+  client: PoolClient,
+  workspaceId: string,
+  actorUserId: string,
+  ttlMs: number = DEFAULT_CATALOG_TTL_MS,
+): Promise<{
+  customers: CustomerRecord[];
+  products: ProductRecord[];
+  cacheHit: boolean;
+}> {
+  const key = `${actorUserId}:${workspaceId}`;
+  const now = Date.now();
+  const cached = workspaceCatalogCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return {
+      customers: cached.customers,
+      products: cached.products,
+      cacheHit: true,
+    };
+  }
+
+  const [customers, products] = await Promise.all([
+    listActiveWorkspaceCustomers(client, workspaceId),
+    listActiveWorkspaceProducts(client, workspaceId),
+  ]);
+
+  if (ttlMs > 0) {
+    workspaceCatalogCache.set(key, {
+      workspaceId,
+      expiresAt: now + ttlMs,
+      customers,
+      products,
+    });
+  }
+
+  return { customers, products, cacheHit: false };
+}
+
+export function invalidateWorkspaceCatalogCache(workspaceId?: string): void {
+  if (!workspaceId) {
+    workspaceCatalogCache.clear();
+    return;
+  }
+  for (const [key, entry] of workspaceCatalogCache.entries()) {
+    if (entry.workspaceId === workspaceId) {
+      workspaceCatalogCache.delete(key);
+    }
+  }
+}
+
 export interface OrderSummaryRow {
   id: string;
   createdAt: string;
