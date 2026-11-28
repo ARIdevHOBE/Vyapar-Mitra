@@ -51,7 +51,7 @@ Key variables:
    - Select `Classic Cola 750 ml`, verify **₹161.50** total (`₹170.00` gross − `₹8.50` 5% discount), and click **Confirm order**.
 4. **Saved Snapshot (`/orders/[id]`)**:
    - Copy the deterministic customer confirmation summary or print an A4 slip (`Ctrl+P`).
-   - Stock is atomically deducted (`COLA750`: `30 → 28`, `SOAP100`: `50 → 47`).
+   - Stock is automically deducted (`COLA750`: `30 → 28`, `SOAP100`: `50 → 47`).
 
 ---
 
