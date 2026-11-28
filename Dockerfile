@@ -11,6 +11,7 @@ COPY src ./src
 COPY db ./db
 COPY scripts ./scripts
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV NEXT_OUTPUT_STANDALONE=1
 RUN npm run build
 
 FROM node:22-alpine AS runner
