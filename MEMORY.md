@@ -32,7 +32,7 @@ Last updated: 2026-11-28T14:02+05:30
     - Updated `.gitignore` (excludes `node_modules/`, `.next/`, `*.tsbuildinfo`, `next-env.d.ts`, `.env*` except `!.env.example`, test reports, logs) and created `.dockerignore`.
     - Added `Dockerfile` (multi-stage `node:22-alpine` with `NEXT_OUTPUT_STANDALONE=1`), `docker-compose.yml` (`postgres:16-alpine` `db` + `app` on port `3000`), and `scripts/docker-init.mjs` (idempotent local auth stub, migrations, and Stage A fixture seeding without external credentials).
     - Added credential-free local demo fallback in `src/lib/env.ts`, `src/lib/auth.ts`, `src/app/signin/page.tsx`, and `src/components/AppShell.tsx` when `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` are absent (no `.env` required to open `/` or `/orders/new`).
-    - Initialized local Git repository (`main` branch); tracked repository size is ~176 KiB (well under 10 MB), with ~9,892+ lines of original code in `src/`, `db/`, `scripts/`, and `tests/`.
+    - Initialized local Git repository (`main` branch) and pushed to `https://github.com/ARIdevHOBE/Vyapar-Mitra.git` (`8ae819c..3a6630b`); tracked repository size is ~184 KiB (well under 10 MB), with 10,012 lines of original code in `src/`, `db/`, `scripts/`, and `tests/`.
   - **Live App Server:** Running on `http://localhost:3000` (production build).
 
 ## 4. Testing & Verification Status
