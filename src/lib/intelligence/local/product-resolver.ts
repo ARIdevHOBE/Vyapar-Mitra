@@ -3,7 +3,7 @@
  */
 
 import type { ProductRecord } from '@/lib/intelligence/resolver';
-import { isUnitCompatible, normalizeDigits } from '@/lib/normalize';
+import { isMeasurementUnit, isUnitCompatible, normalizeDigits, parsePackageMeasure } from '@/lib/normalize';
 import { HIGH_CONFIDENCE_FLOOR, MEDIUM_CONFIDENCE_FLOOR, CANDIDATE_MARGIN_FLOOR } from './dealer-resolver';
 import { transliterateDevanagariToLatin } from './normalizer';
 import {
@@ -57,7 +57,7 @@ export function scoreProductCandidates(
       product: null,
       score: 0,
       candidates: [],
-      issueMessage: 'Choose a product from catalogue.',
+      issueMessage: 'Please choose an item from the catalogue.',
     };
   }
 
@@ -189,10 +189,22 @@ export function scoreProductCandidates(
         signal = 'variant_token';
       }
 
-      // Subtle unit compatibility signal (+2 compatible, -6 incompatible) without overriding variant collisions
+      // Subtle unit compatibility signal (+2 compatible or convertible dimension, -6 incompatible) without overriding variant collisions
       if (unitText && raw >= 55) {
         const uCheck = isUnitCompatible(unitText, p.sellUnit);
-        raw = uCheck.compatible ? Math.min(99, raw + 2) : Math.max(0, raw - 6);
+        if (uCheck.compatible) {
+          raw = Math.min(99, raw + 2);
+        } else if (isMeasurementUnit(unitText)) {
+          const pkg = parsePackageMeasure(p.variantLabel, p.name);
+          const normU = uCheck.normalizedUnit;
+          const dimMatch =
+            pkg &&
+            ((pkg.dimension === 'mass' && (normU === 'kg' || normU === 'g')) ||
+              (pkg.dimension === 'volume' && (normU === 'l' || normU === 'ml')));
+          raw = dimMatch ? Math.min(99, raw + 1) : Math.max(0, raw - 6);
+        } else {
+          raw = Math.max(0, raw - 6);
+        }
       }
 
       bestScore = raw;
@@ -214,7 +226,7 @@ export function scoreProductCandidates(
       product: null,
       score: 0,
       candidates: [],
-      issueMessage: `Product "${combinedPhrase}" not found. Search catalogue.`,
+      issueMessage: `Couldn’t find “${combinedPhrase}” — search the catalogue to pick the right item.`,
     };
   }
 
@@ -233,7 +245,7 @@ export function scoreProductCandidates(
       product: null,
       score: top.score,
       candidates: closeCandidates,
-      issueMessage: `Choose a variant for "${productPhrase.trim()}".`,
+      issueMessage: `Choose a variant for “${productPhrase.trim()}”.`,
     };
   }
 
@@ -250,7 +262,7 @@ export function scoreProductCandidates(
       product: null,
       score: Math.min(top.score, 84),
       candidates: scored.slice(0, 3),
-      issueMessage: `Choose a variant for "${productPhrase.trim()}".`,
+      issueMessage: `Choose a variant for “${productPhrase.trim()}”.`,
     };
   }
 
@@ -271,7 +283,7 @@ export function scoreProductCandidates(
       product: null,
       score: top.score,
       candidates: scored.slice(0, 3),
-      issueMessage: `No exact match for "${productPhrase.trim()}". Choose a variant or search catalogue.`,
+      issueMessage: `Multiple items are similar to “${productPhrase.trim()}” — pick one or search the catalogue.`,
     };
   }
 
@@ -281,6 +293,6 @@ export function scoreProductCandidates(
     product: null,
     score: top.score,
     candidates: scored.slice(0, 3),
-    issueMessage: `Product "${productPhrase.trim()}" not matched cleanly. Search catalogue.`,
+    issueMessage: `Couldn’t match “${productPhrase.trim()}” automatically — search the catalogue to select it.`,
   };
 }

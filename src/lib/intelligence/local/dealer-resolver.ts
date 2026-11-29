@@ -52,7 +52,7 @@ export function scoreDealerCandidates(
       score: 0,
       candidates: [],
       matchedPhrase: null,
-      issueMessage: 'Select a customer for this order.',
+      issueMessage: 'Please select a customer for this order.',
     };
   }
 
@@ -149,7 +149,7 @@ export function scoreDealerCandidates(
       score: 0,
       candidates: [],
       matchedPhrase: trimmed,
-      issueMessage: `Customer "${trimmed}" not found. Search customers.`,
+      issueMessage: `New customer “${trimmed}” — search existing customers or add them.`,
     };
   }
 
@@ -170,7 +170,7 @@ export function scoreDealerCandidates(
       score: top.score,
       candidates: sameNameCandidates,
       matchedPhrase: trimmed,
-      issueMessage: `Which ${top.customer.name}? Choose locality.`,
+      issueMessage: `Multiple “${top.customer.name}” locations found — choose the right locality.`,
     };
   }
 
@@ -195,8 +195,8 @@ export function scoreDealerCandidates(
       matchedPhrase: trimmed,
       issueMessage:
         second && margin < CANDIDATE_MARGIN_FLOOR
-          ? `Multiple dealers match "${trimmed}". Choose one.`
-          : `Confirm dealer match for "${trimmed}".`,
+          ? `Multiple customers match “${trimmed}” — please choose one.`
+          : `Confirm customer match for “${trimmed}”.`,
     };
   }
 
@@ -207,6 +207,6 @@ export function scoreDealerCandidates(
     score: top.score,
     candidates: scored.slice(0, 3),
     matchedPhrase: trimmed,
-    issueMessage: `Customer "${trimmed}" not matched with high confidence. Search or choose a suggestion.`,
+    issueMessage: `Customer “${trimmed}” wasn’t an exact match — pick a suggestion, search, or add them.`,
   };
 }

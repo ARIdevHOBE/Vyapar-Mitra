@@ -3,7 +3,15 @@ import {
   parseDeliveryDateText,
   parseDeliveryTimeText,
 } from '@/lib/dates';
-import { isUnitCompatible, normalizeLookupKey, parseQuantityText } from '@/lib/normalize';
+import {
+  isMeasurementUnit,
+  isUnitCompatible,
+  normalizeLookupKey,
+  normalizeUnit,
+  parseQuantityText,
+  resolveProductUnitConversion,
+  type UnitConversionSuggestion,
+} from '@/lib/normalize';
 import type {
   LocalExtractionDiagnostics,
   LocalLineDiagnostics,
@@ -41,6 +49,7 @@ export interface CustomerResolution {
   status: 'resolved' | 'ambiguous' | 'unresolved';
   customer: CustomerRecord | null;
   candidates: CustomerRecord[];
+  extractedCustomerText?: string | null;
   confidenceScore?: number;
   decision?: 'auto' | 'confirm' | 'unresolved';
   issueMessage?: string;
@@ -76,6 +85,12 @@ export interface ProposedDraftLine {
   quantity: number | null;
   confidenceScore?: number;
   matchDecision?: 'auto' | 'confirm' | 'unresolved';
+  unitConversion?: {
+    convertedFromLabel?: string;
+    packageDisplayLabel?: string;
+    spokenMeasureLabel?: string;
+    suggestedQuantities: UnitConversionSuggestion[];
+  };
   candidates: ProductCandidate[];
   issues: LineIssue[];
 }
@@ -120,10 +135,12 @@ export function resolveCustomerFromRecords(
       status: 'unresolved',
       customer: null,
       candidates: [],
+      extractedCustomerText: null,
       issueMessage: 'Select a customer for this order.',
     };
   }
 
+  const trimmedCustomerText = customerText.trim();
   const query = normalizeLookupKey(customerText);
 
   // 1. Exact full match on "name locality"
@@ -132,13 +149,23 @@ export function resolveCustomerFromRecords(
     return withLocality === query;
   });
   if (fullMatches.length === 1) {
-    return { status: 'resolved', customer: fullMatches[0]!, candidates: fullMatches };
+    return {
+      status: 'resolved',
+      customer: fullMatches[0]!,
+      candidates: fullMatches,
+      extractedCustomerText: trimmedCustomerText,
+    };
   }
 
   // 2. Exact match on name_key
   const nameMatches = activeCustomers.filter((c) => c.nameKey === query);
   if (nameMatches.length === 1) {
-    return { status: 'resolved', customer: nameMatches[0]!, candidates: nameMatches };
+    return {
+      status: 'resolved',
+      customer: nameMatches[0]!,
+      candidates: nameMatches,
+      extractedCustomerText: trimmedCustomerText,
+    };
   }
 
   if (nameMatches.length > 1) {
@@ -151,13 +178,15 @@ export function resolveCustomerFromRecords(
         status: 'resolved',
         customer: localityFiltered[0]!,
         candidates: localityFiltered,
+        extractedCustomerText: trimmedCustomerText,
       };
     }
     return {
       status: 'ambiguous',
       customer: null,
       candidates: nameMatches,
-      issueMessage: `Which ${nameMatches[0]!.name}? Choose locality.`,
+      extractedCustomerText: trimmedCustomerText,
+      issueMessage: `Multiple “${nameMatches[0]!.name}” locations found — choose the right locality.`,
     };
   }
 
@@ -166,7 +195,12 @@ export function resolveCustomerFromRecords(
     (c) => query.startsWith(c.nameKey) && query.includes(normalizeLookupKey(c.locality)),
   );
   if (prefixMatches.length === 1) {
-    return { status: 'resolved', customer: prefixMatches[0]!, candidates: prefixMatches };
+    return {
+      status: 'resolved',
+      customer: prefixMatches[0]!,
+      candidates: prefixMatches,
+      extractedCustomerText: trimmedCustomerText,
+    };
   }
 
   // 4. Trigram suggestion ranking (never auto-selected)
@@ -187,10 +221,11 @@ export function resolveCustomerFromRecords(
     status: 'unresolved',
     customer: null,
     candidates: ranked,
+    extractedCustomerText: trimmedCustomerText,
     issueMessage:
       ranked.length > 0
-        ? `Customer "${customerText.trim()}" not matched exactly. Choose a suggestion or search.`
-        : `Customer "${customerText.trim()}" not found. Search customers.`,
+        ? `Customer “${trimmedCustomerText}” wasn’t an exact match — pick a suggestion, search, or add them.`
+        : `New customer “${trimmedCustomerText}” — search existing customers or add them.`,
   };
 }
 
@@ -265,11 +300,29 @@ export function resolveProductFromRecords(
       candidates: aliasMatches
         .sort((a, b) => a.sku.localeCompare(b.sku))
         .map((p) => ({ product: p, score: 1, matchType: 'exact_alias' })),
-      issueMessage: `Choose a variant for "${productText.trim()}".`,
+      issueMessage: `Choose a variant for “${productText.trim()}”.`,
     };
   }
 
-  // 4. Trigram ranking (floor 0.30, descending score then SKU). Never auto-select fuzzy hits.
+  // 4. Strict exact-token single-product match (handles Gemini outputs like "Turmeric Powder" without size suffix)
+  const queryTokens = combinedQuery.split(/\s+/).filter(Boolean);
+  if (queryTokens.length >= 2) {
+    const exactTokenMatches = activeProducts.filter((p) => {
+      const nameTokens = new Set(p.nameKey.split(/\s+/).filter(Boolean));
+      return queryTokens.every((qt) => nameTokens.has(qt));
+    });
+    if (exactTokenMatches.length === 1) {
+      return {
+        status: 'resolved',
+        product: exactTokenMatches[0]!,
+        candidates: [
+          { product: exactTokenMatches[0]!, score: 0.95, matchType: 'exact_name' },
+        ],
+      };
+    }
+  }
+
+  // 5. Trigram ranking (floor 0.30, descending score then SKU). Never auto-select fuzzy hits.
   const fuzzyRanked: ProductCandidate[] = activeProducts
     .filter((p) => matchesVariantTerms(p, variantTokens))
     .map((p) => {
@@ -294,8 +347,8 @@ export function resolveProductFromRecords(
     candidates: fuzzyRanked,
     issueMessage:
       fuzzyRanked.length > 0
-        ? `No exact match for "${productText.trim()}". Choose a variant or search catalogue.`
-        : `Product "${productText.trim()}" not found. Search catalogue.`,
+        ? `Multiple items are similar to “${productText.trim()}” — pick one or search the catalogue.`
+        : `Couldn’t find “${productText.trim()}” — search the catalogue to pick the right item.`,
   };
 }
 
@@ -325,46 +378,70 @@ function buildLineProposal(
   clientLineId: string,
   extracted: ExtractionLine,
   products: ReadonlyArray<ProductRecord>,
-  fallback?: { quantity: number | null; unitText: string | null },
+  fallback?: {
+    productId?: string | null;
+    quantity: number | null;
+    unitText: string | null;
+    hadIncompatibleUnit?: boolean;
+  },
   localLineDiag?: LocalLineDiagnostics,
 ): ProposedDraftLine {
-  const prodRes = localLineDiag
-    ? mapLocalProductMatch(localLineDiag)
-    : resolveProductFromRecords(
-        extracted.productText,
-        extracted.variantText,
-        products,
-      );
+  const normProdText = normalizeLookupKey(extracted.productText);
+  const normQtyPart = extracted.quantityText ? normalizeLookupKey(extracted.quantityText) : '';
+  const normUnitPart = extracted.unitText ? normalizeLookupKey(extracted.unitText) : '';
+  const isPureQtyOrUnitAmend =
+    extracted.operation === 'replace' &&
+    Boolean(fallback?.productId) &&
+    (normProdText === '' ||
+      normProdText === normQtyPart ||
+      normProdText === `${normQtyPart} ${normUnitPart}`.trim());
 
-  const effectiveUnitText =
-    extracted.unitText ?? (extracted.operation === 'replace' ? fallback?.unitText ?? null : null);
+  const fallbackProduct = fallback?.productId
+    ? products.find((p) => p.id === fallback.productId && p.active) ?? null
+    : null;
 
-  let parsedQty: number | null = null;
-  const qtyIssues: LineIssue[] = [];
+  let prodRes: ProductResolution =
+    isPureQtyOrUnitAmend && fallbackProduct
+      ? {
+          status: 'resolved',
+          product: fallbackProduct,
+          candidates: [{ product: fallbackProduct, score: 1, matchType: 'exact_name' }],
+        }
+      : localLineDiag
+        ? mapLocalProductMatch(localLineDiag)
+        : resolveProductFromRecords(
+            extracted.productText,
+            extracted.variantText,
+            products,
+          );
 
-  if (extracted.quantityText && extracted.quantityText.trim()) {
-    const qRes = parseQuantityText(extracted.quantityText, effectiveUnitText);
-    if (qRes.ok) {
-      parsedQty = qRes.quantity;
-    } else if (
-      localLineDiag?.quantityNumeric !== null &&
-      localLineDiag?.quantityNumeric !== undefined &&
-      localLineDiag.quantityIssueReason === 'fraction_or_decimal'
-    ) {
-      qtyIssues.push({
-        code: 'INVALID_QUANTITY',
-        message: `Fractional quantity (${localLineDiag.quantityNumeric}) requires a whole number in ${prodRes.product?.sellUnit ?? 'selling units'}.`,
-      });
-    } else {
-      qtyIssues.push({ code: 'INVALID_QUANTITY', message: qRes.message });
-    }
-  } else if (extracted.operation === 'replace' && fallback?.quantity != null) {
-    parsedQty = fallback.quantity;
-  } else {
-    qtyIssues.push({ code: 'MISSING_QUANTITY', message: 'Enter a whole number quantity.' });
+  if (
+    extracted.operation === 'replace' &&
+    prodRes.status === 'unresolved' &&
+    prodRes.candidates.length === 0 &&
+    fallbackProduct
+  ) {
+    prodRes = {
+      status: 'resolved',
+      product: fallbackProduct,
+      candidates: [{ product: fallbackProduct, score: 1, matchType: 'exact_name' }],
+    };
   }
 
+  let effectiveUnitText =
+    extracted.unitText ??
+    (extracted.operation === 'replace' && !fallback?.hadIncompatibleUnit
+      ? fallback?.unitText ?? null
+      : extracted.operation === 'replace' && prodRes.product
+        ? prodRes.product.sellUnit
+        : null);
+
+  const product = prodRes.product;
+  let parsedQty: number | null = null;
+  const qtyIssues: LineIssue[] = [];
   const issues: LineIssue[] = [];
+  let unitConversion: ProposedDraftLine['unitConversion'] | undefined;
+
   if (prodRes.status === 'ambiguous') {
     issues.push({
       code: 'AMBIGUOUS_PRODUCT',
@@ -373,31 +450,125 @@ function buildLineProposal(
   } else if (prodRes.status === 'unresolved') {
     issues.push({
       code: 'UNKNOWN_PRODUCT',
-      message: prodRes.issueMessage ?? 'Search catalogue to select a product.',
+      message: prodRes.issueMessage ?? 'Search the catalogue to select this item.',
     });
+  }
+
+  if (
+    product &&
+    effectiveUnitText &&
+    isMeasurementUnit(effectiveUnitText) &&
+    extracted.quantityText &&
+    extracted.quantityText.trim()
+  ) {
+    const conv = resolveProductUnitConversion({
+      quantityText: extracted.quantityText,
+      parsedQuantity: null,
+      unitText: effectiveUnitText,
+      sellUnit: product.sellUnit,
+      variantLabel: product.variantLabel,
+      productName: product.name,
+    });
+    if (conv?.status === 'exact') {
+      parsedQty = conv.quantity;
+      effectiveUnitText = conv.sellUnit;
+      if (conv.convertedFromLabel) {
+        unitConversion = {
+          convertedFromLabel: conv.convertedFromLabel,
+          packageDisplayLabel: product.variantLabel,
+          suggestedQuantities: [],
+        };
+      }
+    } else if (conv?.status === 'incompatible') {
+      parsedQty = null;
+      issues.push({
+        code: 'INCOMPATIBLE_UNIT',
+        message: conv.message,
+      });
+      unitConversion = {
+        packageDisplayLabel: conv.packageDisplayLabel,
+        spokenMeasureLabel: conv.spokenMeasureLabel,
+        suggestedQuantities: conv.suggestedQuantities,
+      };
+    }
+  }
+
+  const hasIncompatibleUnit = issues.some((i) => i.code === 'INCOMPATIBLE_UNIT');
+
+  if (parsedQty === null && !hasIncompatibleUnit) {
+    if (extracted.quantityText && extracted.quantityText.trim()) {
+      const qRes = parseQuantityText(extracted.quantityText, effectiveUnitText);
+      if (qRes.ok) {
+        parsedQty = qRes.quantity;
+      } else if (
+        localLineDiag?.quantityNumeric !== null &&
+        localLineDiag?.quantityNumeric !== undefined &&
+        localLineDiag.quantityIssueReason === 'fraction_or_decimal'
+      ) {
+        qtyIssues.push({
+          code: 'INVALID_QUANTITY',
+          message: `Quantity (${localLineDiag.quantityNumeric}) must be a whole number in ${product?.sellUnit ?? 'selling units'}.`,
+        });
+      } else {
+        qtyIssues.push({ code: 'INVALID_QUANTITY', message: qRes.message });
+      }
+    } else if (extracted.operation === 'replace' && fallback?.quantity != null) {
+      parsedQty = fallback.quantity;
+    } else {
+      qtyIssues.push({ code: 'MISSING_QUANTITY', message: 'Please enter a whole-number quantity.' });
+    }
   }
 
   issues.push(...qtyIssues);
 
-  const product = prodRes.product;
   if (product) {
-    const unitCheck = isUnitCompatible(effectiveUnitText, product.sellUnit);
-    if (!unitCheck.compatible) {
-      issues.push({
-        code: 'INCOMPATIBLE_UNIT',
-        message: unitCheck.message ?? `Specify quantity in ${product.sellUnit}s.`,
+    if (!hasIncompatibleUnit && effectiveUnitText) {
+      const conv = resolveProductUnitConversion({
+        quantityText: extracted.quantityText,
+        parsedQuantity: parsedQty,
+        unitText: effectiveUnitText,
+        sellUnit: product.sellUnit,
+        variantLabel: product.variantLabel,
+        productName: product.name,
       });
+      if (conv?.status === 'incompatible') {
+        if (conv.reason !== 'unit_mismatch' || isMeasurementUnit(effectiveUnitText)) {
+          parsedQty = null;
+        }
+        issues.push({
+          code: 'INCOMPATIBLE_UNIT',
+          message: conv.message,
+        });
+        unitConversion = {
+          packageDisplayLabel: conv.packageDisplayLabel,
+          spokenMeasureLabel: conv.spokenMeasureLabel,
+          suggestedQuantities: conv.suggestedQuantities,
+        };
+      } else {
+        const unitCheck = isUnitCompatible(effectiveUnitText, product.sellUnit);
+        if (!unitCheck.compatible) {
+          if (normalizeUnit(effectiveUnitText) === 'dozen') {
+            parsedQty = null;
+          }
+          issues.push({
+            code: 'INCOMPATIBLE_UNIT',
+            message: unitCheck.message ?? `Specify quantity in ${product.sellUnit}s.`,
+          });
+        } else {
+          effectiveUnitText = product.sellUnit;
+        }
+      }
     }
 
     if (product.onHand === null) {
       issues.push({
         code: 'MISSING_STOCK',
-        message: 'Stock balance is missing for this product.',
+        message: 'Stock count is missing for this item.',
       });
     } else if (parsedQty !== null && parsedQty > product.onHand) {
       issues.push({
         code: 'INSUFFICIENT_STOCK',
-        message: `${product.onHand} ${product.sellUnit}s available. You requested ${parsedQty}.`,
+        message: `Only ${product.onHand} ${product.sellUnit}s available (you entered ${parsedQty}).`,
       });
     }
   }
@@ -423,6 +594,7 @@ function buildLineProposal(
           matchDecision: localLineDiag.productMatch.decision,
         }
       : {}),
+    ...(unitConversion ? { unitConversion } : {}),
     candidates: prodRes.candidates,
     issues,
   };
@@ -501,10 +673,13 @@ export function applyExtractionToDraft(params: {
   let customerResolution: CustomerResolution | null = null;
   if (localDiagnostics?.dealerMatch) {
     const dm = localDiagnostics.dealerMatch;
+    const extractedCustomerText =
+      extraction.customerText?.trim() || dm.matchedPhrase?.trim() || null;
     customerResolution = {
       status: dm.status,
       customer: dm.decision === 'auto' ? dm.customer : null,
       candidates: dm.candidates.map((c) => c.customer),
+      extractedCustomerText,
       confidenceScore: dm.score,
       decision: dm.decision,
       issueMessage: dm.issueMessage,
@@ -546,7 +721,7 @@ export function applyExtractionToDraft(params: {
     basketIssues.push({
       code: 'MISSING_CUSTOMER',
       field: 'customer',
-      message: 'Select a customer for this order.',
+      message: 'Please select a customer for this order.',
     });
   }
 
@@ -588,7 +763,7 @@ export function applyExtractionToDraft(params: {
           basketIssues.push({
             code: 'AMBIGUOUS_TARGET_ROW',
             field: 'lines',
-            message: 'Select which order row this correction applies to.',
+            message: 'Please choose which item this correction applies to.',
           });
           continue;
         }
@@ -597,13 +772,16 @@ export function applyExtractionToDraft(params: {
           lines.splice(targetIdx, 1);
         } else {
           const prev = lines[targetIdx]!;
+          const prevHadIncompatible = prev.issues.some((i) => i.code === 'INCOMPATIBLE_UNIT');
           lines[targetIdx] = buildLineProposal(
             prev.clientLineId,
             extLine,
             products,
             {
+              productId: prev.productId,
               quantity: prev.quantity,
-              unitText: prev.unitText ?? prev.sellUnit,
+              unitText: prevHadIncompatible ? prev.sellUnit : prev.unitText ?? prev.sellUnit,
+              hadIncompatibleUnit: prevHadIncompatible,
             },
             lineDiag,
           );
@@ -617,15 +795,16 @@ export function applyExtractionToDraft(params: {
   lines.forEach((line, idx) => {
     if (!line.productId) return;
     if (seenProducts.has(line.productId)) {
+      const dupLabel = line.name ?? line.sku ?? 'This item';
       line.issues.push({
         code: 'DUPLICATE_SKU',
-        message: `Duplicate item (${line.sku}). Merge quantities into a single row or remove duplicate.`,
+        message: `${dupLabel} is added twice — combine the quantities or remove one.`,
       });
       const firstIdx = seenProducts.get(line.productId)!;
       if (!lines[firstIdx]!.issues.some((i) => i.code === 'DUPLICATE_SKU')) {
         lines[firstIdx]!.issues.push({
           code: 'DUPLICATE_SKU',
-          message: `Duplicate item (${line.sku}). Merge quantities into a single row or remove duplicate.`,
+          message: `${dupLabel} is added twice — combine the quantities or remove one.`,
         });
       }
     } else {
@@ -637,13 +816,13 @@ export function applyExtractionToDraft(params: {
     basketIssues.push({
       code: 'NO_LINES',
       field: 'lines',
-      message: 'Add at least one product line.',
+      message: 'Please add at least one item to the order.',
     });
   } else if (lines.length > 20) {
     basketIssues.push({
       code: 'TOO_MANY_LINES',
       field: 'lines',
-      message: 'Maximum 20 lines allowed per order.',
+      message: 'You can add up to 20 items per order.',
     });
   }
 
@@ -658,7 +837,7 @@ export function applyExtractionToDraft(params: {
       code: 'DISCOUNT_UNSUPPORTED',
       field: 'discount',
       message:
-        'Custom discount rates are not supported. Select authorized usual discount or no discount.',
+        'Custom discount percentages aren’t supported — choose the customer’s usual discount or no discount.',
     });
   }
 
@@ -707,7 +886,7 @@ export function applyExtractionToDraft(params: {
     basketIssues.push({
       code: 'DELIVERY_ADDRESS_REQUIRED',
       field: 'deliveryAddress',
-      message: 'Delivery requested without an address. Enter a delivery address.',
+      message: 'Please enter a delivery address.',
     });
   }
 

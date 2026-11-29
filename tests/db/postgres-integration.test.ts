@@ -8,6 +8,8 @@ import { applyExtractionToDraft } from '@/lib/intelligence/resolver';
 import { confirmOrderTransaction } from '@/lib/orders/confirm';
 import { buildOrderPreview } from '@/lib/orders/preview';
 import {
+  checkWorkspaceCustomerDuplicates,
+  createWorkspaceCustomer,
   getCachedWorkspaceCatalog,
   invalidateWorkspaceCatalogCache,
   listWorkspaceOrders,
@@ -24,6 +26,13 @@ const ACTOR_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const ACTOR_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
 const SHARMA_ID = 'c1111111-1111-4111-8111-111111111101';
+const SEED_CUSTOMER_IDS = [
+  'c1111111-1111-4111-8111-111111111101',
+  'c1111111-1111-4111-8111-111111111102',
+  'c1111111-1111-4111-8111-111111111103',
+  'c2222222-2222-4222-8222-222222222201',
+  'c2222222-2222-4222-8222-222222222202',
+];
 const COLA_ID = 'd1111111-1111-4111-8111-111111111101';
 const ZERO_ID = 'd1111111-1111-4111-8111-111111111102';
 const SOAP_ID = 'd1111111-1111-4111-8111-111111111103';
@@ -53,6 +62,26 @@ describeDb('PostgreSQL transactional, RLS, and concurrency invariants', () => {
   });
 
   afterAll(async () => {
+    await adminPool?.query(`DELETE FROM orderflow.stock_movements WHERE workspace_id IN ($1, $2)`, [
+      WORKSPACE_A,
+      WORKSPACE_B,
+    ]);
+    await adminPool?.query(`DELETE FROM orderflow.order_lines WHERE workspace_id IN ($1, $2)`, [
+      WORKSPACE_A,
+      WORKSPACE_B,
+    ]);
+    await adminPool?.query(`DELETE FROM orderflow.orders WHERE workspace_id IN ($1, $2)`, [
+      WORKSPACE_A,
+      WORKSPACE_B,
+    ]);
+    await adminPool?.query(
+      `DELETE FROM orderflow.customers WHERE workspace_id IN ($1, $2) AND NOT (id = ANY($3::uuid[]))`,
+      [WORKSPACE_A, WORKSPACE_B, SEED_CUSTOMER_IDS],
+    );
+    await adminPool?.query(
+      `UPDATE orderflow.stock SET on_hand = opening_qty WHERE workspace_id IN ($1, $2)`,
+      [WORKSPACE_A, WORKSPACE_B],
+    );
     await runtimePool?.end();
     await adminPool?.end();
   });
@@ -71,6 +100,10 @@ describeDb('PostgreSQL transactional, RLS, and concurrency invariants', () => {
       WORKSPACE_A,
       WORKSPACE_B,
     ]);
+    await adminPool.query(
+      `DELETE FROM orderflow.customers WHERE workspace_id IN ($1, $2) AND NOT (id = ANY($3::uuid[]))`,
+      [WORKSPACE_A, WORKSPACE_B, SEED_CUSTOMER_IDS],
+    );
     await adminPool.query(
       `UPDATE orderflow.stock SET on_hand = opening_qty WHERE workspace_id IN ($1, $2)`,
       [WORKSPACE_A, WORKSPACE_B],
@@ -831,5 +864,134 @@ describeDb('PostgreSQL transactional, RLS, and concurrency invariants', () => {
       invalidateWorkspaceCatalogCache();
       if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
     }
+  });
+
+  it('persists new customers under RLS, enforces duplicate prevention, and confirms orders with expanded Kirana SKUs', async () => {
+    // 1. Exact duplicate check blocks identical name + locality
+    const exactDup = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        createWorkspaceCustomer(c, WORKSPACE_A, {
+          name: 'Sharma Traders',
+          locality: 'Park Road',
+          discountBps: 500,
+        }),
+      runtimePool,
+    );
+    expect(exactDup.status).toBe('exact_duplicate');
+
+    // 2. Potential duplicate check flags similar name / different locality until confirmed
+    const potentialDup = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        createWorkspaceCustomer(c, WORKSPACE_A, {
+          name: 'Sharma Trader',
+          locality: 'Vijay Nagar',
+          discountBps: 200,
+        }),
+      runtimePool,
+    );
+    expect(potentialDup.status).toBe('potential_duplicate');
+    if (potentialDup.status === 'potential_duplicate') {
+      expect(potentialDup.potentialDuplicates.some((d) => d.id === SHARMA_ID)).toBe(true);
+    }
+
+    // 3. Brand-new customer creates cleanly and is visible in directory & isolated from Workspace B
+    const created = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        createWorkspaceCustomer(c, WORKSPACE_A, {
+          name: 'Anand Kirana',
+          locality: 'Station Road',
+          defaultAddress: 'Shop 9, Station Road',
+          discountBps: 300,
+        }),
+      runtimePool,
+    );
+    expect(created.status).toBe('created');
+    if (created.status !== 'created') return;
+
+    const searchA = await withActorTx(
+      ACTOR_A,
+      (c) => searchWorkspaceCustomers(c, WORKSPACE_A, 'Anand Kirana', null, 25),
+      runtimePool,
+    );
+    expect(searchA.items.some((x) => x.id === created.customer.id)).toBe(true);
+
+    const searchB = await withActorTx(
+      ACTOR_B,
+      (c) => searchWorkspaceCustomers(c, WORKSPACE_B, 'Anand Kirana', null, 25),
+      runtimePool,
+    );
+    expect(searchB.items).toHaveLength(0);
+
+    // 4. Actor B cannot insert directly into Workspace A (RLS check)
+    await expect(
+      withActorTx(
+        ACTOR_B,
+        (c) =>
+          c.query(
+            `INSERT INTO orderflow.customers (workspace_id, name, name_key, locality, discount_bps, active)
+             VALUES ($1, 'Cross Tenant', 'cross tenant', 'Bad', 0, true)`,
+            [WORKSPACE_A],
+          ),
+        runtimePool,
+      ),
+    ).rejects.toThrow(/row-level security/i);
+
+    // 5. Confirm order for the newly created customer using expanded Kirana products (RICE5KG + HALDI200)
+    const { customers, products } = await withActorTx(
+      ACTOR_A,
+      (c) => getCachedWorkspaceCatalog(c, WORKSPACE_A, ACTOR_A, 0),
+      runtimePool,
+    );
+    expect(products.length).toBeGreaterThanOrEqual(23);
+    const rice = products.find((p) => p.sku === 'RICE5KG')!;
+    const haldi = products.find((p) => p.sku === 'HALDI200')!;
+    expect(rice).toBeDefined();
+    expect(haldi).toBeDefined();
+
+    const preview = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        buildOrderPreview(
+          c,
+          {
+            actorId: ACTOR_A,
+            workspaceId: WORKSPACE_A,
+            input: {
+              draftId: crypto.randomUUID(),
+              customerId: created.customer.id,
+              discountRequest: 'usual',
+              deliveryDate: null,
+              deliveryTimeText: null,
+              deliveryAddress: null,
+              notes: null,
+              lines: [
+                { clientLineId: 'k1', productId: rice.id, quantity: 2 },
+                { clientLineId: 'k2', productId: haldi.id, quantity: 3 },
+              ],
+            },
+            signingOverride: SIGNING,
+          },
+        ),
+      runtimePool,
+    );
+    expect(preview.valid).toBe(true);
+
+    const confirmed = await withActorTx(
+      ACTOR_A,
+      (c) =>
+        confirmOrderTransaction(c, {
+          token: preview.token!,
+          actorId: ACTOR_A,
+          workspaceId: WORKSPACE_A,
+          signingOverride: SIGNING,
+        }),
+      runtimePool,
+    );
+    expect(confirmed.status).toBe(201);
+    expect(confirmed.order.customerId).toBe(created.customer.id);
+    expect(confirmed.order.customerName).toBe('Anand Kirana');
   });
 });

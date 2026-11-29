@@ -253,6 +253,60 @@ function extractMetadata(nfkc: string): {
   };
 }
 
+const BUSINESS_NAME_KEYWORDS = new Set([
+  'traders',
+  'trader',
+  'stores',
+  'store',
+  'kirana',
+  'mart',
+  'supermart',
+  'agencies',
+  'agency',
+  'provision',
+  'provisions',
+  'general',
+  'enterprise',
+  'enterprises',
+  'supermarket',
+  'bazaar',
+  'bazar',
+  'brothers',
+  'bros',
+  'sons',
+  'associates',
+  'distributors',
+  'distributor',
+  'wholesale',
+  'emporium',
+  'corner',
+  'depot',
+  'ट्रेडर्स',
+  'स्टोर',
+  'स्टोर्स',
+  'किराना',
+  'मार्ट',
+  'एजेंसी',
+  'जनरल',
+  'प्रोविजन',
+]);
+
+const NON_CUSTOMER_HEAD_WORDS = new Set([
+  'hello',
+  'hi',
+  'hey',
+  'how',
+  'what',
+  'why',
+  'when',
+  'where',
+  'who',
+  'namaste',
+  'good',
+  'kya',
+  'kaise',
+]);
+
 function detectDealerInTranscript(
   nfkc: string,
   tokens: ReadonlyArray<TranscriptToken>,
@@ -268,7 +322,7 @@ function detectDealerInTranscript(
   const prefixCueRe =
     /\b(?:send\s+to|deliver\s+to|order\s+for|for\s+dealer|dealer|customer|party)\s+([\p{L}\p{N}\s]+?)(?=\s*(?:,|।|\.|;|\bko\b|\bke\b|\band\b|\baur\b|\b\d+\b|$))/iu;
   const suffixCueRe =
-    /([\p{L}\p{N}\s]+?)\s+(?:ko\s+bhejo|ko\s+bhejna|ko\s+de\s+dena|ke\s+paas\s+bhejna|ke\s+liye|ko)\b/iu;
+    /([\p{L}\p{N}\s]+?)\s+(?:ko\s+bhejo|ko\s+bhejna|ko\s+de\s+dena|ke\s+paas\s+bhejna|ke\s+liye|ko|को\s+भेजो|को\s+भेजना|को\s+दे\s+देना|के\s+पास\s+भेजना|के\s+लिए|को)\b/iu;
 
   const cueCandidates: Array<{ phrase: string; start: number; end: number }> = [];
   const pm = prefixCueRe.exec(nfkc);
@@ -373,6 +427,73 @@ function detectDealerInTranscript(
       dealerMatch: bestGram.res,
       dealerSpan: bestGram.span,
     };
+  }
+
+  // 3. Detect unfamiliar customer in leading clause (e.g. "Anand Kirana, 2 packs Maggi")
+  const unconsumedAll = tokens.filter((t) => !isTokenConsumed(t, consumed));
+  const headTokens: TranscriptToken[] = [];
+  let boundaryIndex = -1;
+  let hasClauseSeparator = false;
+
+  for (let i = 0; i < unconsumedAll.length; i += 1) {
+    const t = unconsumedAll[i]!;
+    if (/^[,;।]$/.test(t.raw)) {
+      hasClauseSeparator = true;
+      boundaryIndex = i;
+      break;
+    }
+    if (/^[.!?]$/.test(t.raw)) {
+      boundaryIndex = i;
+      break;
+    }
+    const numHere = parseNumberSpanAt(unconsumedAll, i);
+    const nextAfterNum = numHere ? unconsumedAll[i + numHere.consumedTokens] : null;
+    const unitAfterNum = nextAfterNum ? isKnownUnitToken(nextAfterNum.norm) : null;
+    if ((numHere && (i === 0 || unitAfterNum)) || isKnownUnitToken(t.norm)) {
+      boundaryIndex = i;
+      break;
+    }
+    if (/^(and|aur|और|plus)$/i.test(t.norm)) {
+      boundaryIndex = i;
+      break;
+    }
+    if (headTokens.length === 0 && FILLER_WORDS.has(t.norm)) {
+      continue;
+    }
+    headTokens.push(t);
+    if (headTokens.length > 5) break;
+  }
+
+  if (
+    headTokens.length >= 1 &&
+    headTokens.length <= 5 &&
+    boundaryIndex !== -1 &&
+    !NON_CUSTOMER_HEAD_WORDS.has(headTokens[0]!.norm)
+  ) {
+    const tailTokens = unconsumedAll.slice(boundaryIndex + (hasClauseSeparator ? 1 : 0));
+    const tailHasOrderContent = tailTokens.some(
+      (t, idx) =>
+        parseNumberSpanAt(tailTokens, idx) !== null ||
+        isKnownUnitToken(t.norm) !== null,
+    );
+    const hasBusinessWord = headTokens.some((t) => BUSINESS_NAME_KEYWORDS.has(t.norm));
+
+    if ((hasClauseSeparator && tailHasOrderContent) || (hasBusinessWord && tailTokens.length > 0)) {
+      const span = {
+        start: headTokens[0]!.start,
+        end: headTokens[headTokens.length - 1]!.end,
+      };
+      const phrase = nfkc.slice(span.start, span.end).trim();
+      const prodCheck = scoreProductCandidates(phrase, null, null, products);
+      if (prodCheck.score < 60 && !/^\d+$/.test(phrase)) {
+        const res = scoreDealerCandidates(phrase, customers, nfkc);
+        return {
+          customerText: phrase.slice(0, 240),
+          dealerMatch: res,
+          dealerSpan: span,
+        };
+      }
+    }
   }
 
   return { customerText: null, dealerMatch: null, dealerSpan: null };
@@ -527,12 +648,11 @@ function splitIntoItemSegments(
         ? isKnownUnitToken(seg.tokens[afterNumIdx]!.norm)
         : null;
 
-      // Only split on a new quantity+sellingUnit AFTER we already saw BOTH an order qty and product words
+      // Only split on a new quantity+unit AFTER we already saw BOTH an order qty and product words
       if (
         numSpan &&
         !isSizeNum &&
         unitAfter &&
-        !SIZE_UNITS.has(unitAfter) &&
         seenOrderQtyInSub &&
         seenProductWordInSub &&
         i > subStartIdx
@@ -598,9 +718,25 @@ function isProductSizeNumber(
   const afterTok = tokens[afterIdx];
   const unitAfter = afterTok ? isKnownUnitToken(afterTok.norm) : null;
 
-  // Check if previous tokens already contain an explicit order quantity+unit (e.g. "20 bags UltraTech cement 50 kg")
-  // or if number is attached to pack-size unit (750 ml, 100 g, 50 kg after product)
-  if (unitAfter && SIZE_UNITS.has(unitAfter)) {
+  // Check if there are already preceding product tokens or an order quantity before this number.
+  // Leading measurements like "400 g Turmeric Powder" or "2 litres Mustard Oil" are order quantities, not pack sizes.
+  let hasPriorOrderQty = false;
+  let hasPriorProductWord = false;
+  for (let k = 0; k < numIdx; k += 1) {
+    const tk = tokens[k]!;
+    if (parseNumberSpanAt(tokens, k)) {
+      hasPriorOrderQty = true;
+    } else if (
+      !isKnownUnitToken(tk.norm) &&
+      !STOP_CLAUSE_WORDS.has(tk.norm) &&
+      !FILLER_WORDS.has(tk.norm)
+    ) {
+      hasPriorProductWord = true;
+    }
+  }
+
+  // Trailing size unit after an existing order quantity+product (e.g. "3 packs Neem Soap 100 g")
+  if (unitAfter && SIZE_UNITS.has(unitAfter) && hasPriorProductWord && hasPriorOrderQty) {
     return true;
   }
 

@@ -1,6 +1,6 @@
 # VyaparVaani (OrderFlow) — Persistent Project Memory
 
-Last updated: 2026-11-28T22:15+05:30
+Last updated: 2026-11-29T07:12+05:30
 
 ## 1. Project Overview
 - **Product Name:** VyaparVaani / OrderFlow ("Speak an Order. Run a Business.")
@@ -76,10 +76,36 @@ Last updated: 2026-11-28T22:15+05:30
 - **Phase 10 (Documentation & Judge Quickstart) — COMPLETE:**
   - Created `EVALS.md` and `TEST_PLAN.md`, and updated `README.md`, `ARCHITECTURE.md`, and `MEMORY.md` with Docker zero-config setup, Gemini-to-Local fallback architecture, and measured verification metrics.
   - Added prominent top-of-README **Judge Demo Check (Quick Start & Walkthrough)** instructions (zero-config Docker + optional local Node/Supabase setup + 5-minute step-by-step verification walkthrough), synced with `origin/main` (`5b6ce33`), and pushed the Local Intelligent Engine, tests, evaluations, and updated documentation to `main`.
+- **Final MVP Enhancements & Critical Bug Fixes — COMPLETE:**
+  - **1. Expanded Kirana Product Catalogue:**
+    - Updated `db/migrations/0002_seed_fixtures.sql` retaining `COLA750`, `ZERO750`, and `SOAP100` unchanged while adding 20 Kirana products across Rice/Atta/Dal/Sugar/Salt (`RICE5KG`, `ATTA10K`, `TOOR1KG`, `SUGAR1K`, `SALT1KG`), Cooking Oil & Spices (`MOIL1L`, `SOIL1L`, `HALDI200`, `MIRCH200`), Biscuits/Snacks/Noodles (`PARLE250`, `NOOD280`, `CHIPS50`, `BHUJ200`), Tea & Beverages (`TEA250`, `COFF100`, `MANGO1L`), and Personal Care & Household (`PASTE150`, `HOIL200`, `DET1KG`, `DISH500`) with English, Hindi (Devanagari), and Hinglish aliases and opening stock balances (`ON CONFLICT ... DO NOTHING` preserves existing orders & stock).
+  - **2. Dynamic Customer Creation & Duplicate Prevention:**
+    - Added `db/migrations/0004_customer_creation_rls.sql` granting `INSERT` on `orderflow.customers` to `orderflow_runtime`, adding RLS policy `customers_insert_member`, and enforcing active uniqueness via `uq_customers_workspace_name_locality_active` on `(workspace_id, name_key, lower(btrim(locality)))`.
+    - Added `checkWorkspaceCustomerDuplicates` and `createWorkspaceCustomer` in `src/lib/orders/catalog.ts`, `DUPLICATE_CUSTOMER` / `POTENTIAL_DUPLICATE` error codes in `src/lib/errors.ts`, and `GET ?checkName=...` + `POST /api/customers` (with same-origin check, actor RLS transaction, duplicate checks, and catalog cache invalidation) in `src/app/api/customers/route.ts`.
+    - Updated `src/lib/intelligence/resolver.ts` (`extractedCustomerText` on `CustomerResolution`) and `src/lib/intelligence/local/extractor-engine.ts` (leading-clause & Devanagari cue unfamiliar-customer detection) so unfamiliar names are surfaced without corrupting product rows.
+    - Updated `src/components/order/OrderWorkbench.tsx` and `src/components/CustomersListClient.tsx` with inline **Add New Customer** flow (auto-populated extracted name, Wispr Flow / manual inputs for locality, address, optional discount %, duplicate check & confirmation UI, automatic selection including auto-selecting the newly added customer's given delivery address, and full draft preservation).
+  - **3. UI Alerts, Required Field Indicators & Natural Messaging:**
+    - Added `.required-star` (`#DC2626`) in `src/app/globals.css` and marked all required fields (`SignInForm.tsx`, `OrderWorkbench.tsx`).
+    - Redesigned alerts in `src/app/globals.css` and `src/components/AlertIcons.tsx` (solid blue info `#328AF1`, solid coral-red error/validation `#F25454`, and solid green success `#36C254` strictly on `OrderDetailClient.tsx` post-order confirmation) and replaced `"Row 1"` / code-like messages with item/customer names across `OrderWorkbench.tsx`, `WisprHelpModal.tsx`, `dealer-resolver.ts`, `product-resolver.ts`, `resolver.ts`, and `preview.ts`.
+  - **4. Critical Bug Fix — Intelligent Unit Conversion & Confirmation Blockers:**
+    - Added `parsePackageMeasure`, `parseMeasurementScalar`, `isMeasurementUnit`, and `resolveProductUnitConversion` in `src/lib/normalize.ts` for exact mass (`kg`/`g`) and volume (`l`/`ml`) conversions into catalogue selling units (`3 kg` Toor Dal `1 kg` → `3 packs`, `10 kg` Basmati Rice `5 kg` → `2 bags`, `2 litres` Mustard Oil `1 L` → `2 bottles`, `400 g` Turmeric Powder `200 g` → `2 packs`) without ever blindly keeping raw quantities when incompatible.
+    - Fixed `isProductSizeNumber` and `splitIntoItemSegments` in `src/lib/intelligence/local/extractor-engine.ts` so leading measurement quantities (`"400 g Turmeric Powder"`, `"2 litres Mustard Oil"`, `"10 kg Basmati Rice"`) are extracted as order quantities rather than skipped as pack-size suffixes.
+    - Updated `src/lib/intelligence/resolver.ts` (including strict exact-token single-product fallback for Gemini product names without size suffixes, plus `isPureQtyOrUnitAmend` so `"10 kg"` / `"2 bags"` voice corrections keep the current item), `src/lib/intelligence/extractor.ts` (Gemini measurement prompt guidance), `src/lib/intelligence/local/product-resolver.ts`, and `src/lib/orders/preview.ts` (measurement conversion validation and suppressing redundant `INVALID_QUANTITY` when `INCOMPATIBLE_UNIT` already blocks).
+    - Updated `src/components/order/OrderWorkbench.tsx` (`mergeDisplayLineIssues` deduplication eliminating double alerts, `applySellingUnitQuantity` 1-click package suggestions like `Use 1 bag (5 kg)`, immediate clearing of `INCOMPATIBLE_UNIT` + unit normalization on manual quantity edit or `selectProductForRow`, and `From ...` conversion badges).
+  - **Verification Results (2026-11-29):**
+    - `npm run db:migrate && npm run db:seed && npm run db:verify`: **PASS** (`0004_customer_creation_rls` applied, 23 Workspace A products seeded, RLS unset-actor & tenant isolation PASS).
+    - `npm run typecheck`: **PASS** (0 errors).
+    - `npm run test:unit`: **PASS** (11 files, 58/58 tests, including unit conversion & voice amendment tests in `tests/unit/kirana-and-customers.test.ts`).
+    - `npm run test:db`: **PASS** (1 file, 11/11 tests, including customer persistence, duplicate prevention, RLS isolation, and expanded Kirana SKU confirmation).
+    - `npx tsx scripts/eval-local-engine.ts`: **PASS** (20/20 dealer, 28/28 product/qty/unit, 20/20 full order accuracy, 17.94 ms avg).
+    - `npx next build --webpack`: **PASS** (15 routes built).
+    - `npx playwright test --workers=1` in **Local Engine mode** (`kirana-and-customer.spec.ts` + `local-provider-ui.spec.ts` + `orderflow.spec.ts`): **PASS** (6/6 tests, 45.0 s).
+    - `npx playwright test tests/e2e/kirana-and-customer.spec.ts tests/e2e/orderflow.spec.ts --workers=1` in **Live Gemini mode** (`gemini-3.5-flash-lite`): **PASS** (5/5 tests, 50.3 s).
+    - `docker compose config --quiet`: **PASS**; tracked file size well below 10 MB.
 
 ## 6. Issues / Blockers / Pending Work
 - Note: `GEMINI_MODEL` is set to `gemini-3.5-flash-lite` in `.env` because `gemini-3.5-flash` repeatedly exceeded the 12s timeout during live testing; this is reversible via `.env` once `gemini-3.5-flash` latency recovers.
 - Live Wispr Flow voice dictation requires manual microphone/OS interaction by the operator on Windows (`C:\Users\Aritra\AppData\Local\WisprFlow\Wispr Flow.exe` is installed and currently not running).
 
 ## 7. Immediate Next Task
-- Operator opens `http://localhost:3000` in Chrome, signs in as `operator.a@orderflow.local`, launches Wispr Flow, executes the Stage A golden rehearsal script in `PHASES.md` / `TESTING.md` (`OF-01`–`OF-06` + A4 print preview), and verifies stock changes to `28` and `47` before Stage B planning.
+- Stage A MVP + Kirana catalogue, dynamic customer creation, alert redesign, and unit conversion fixes committed and pushed to `origin/main`; ready for live Wispr Flow rehearsal (`OF-01`) and Docker Compose runtime check on a Docker-enabled host.

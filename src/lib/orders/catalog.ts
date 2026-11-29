@@ -1,6 +1,8 @@
 import type { PoolClient } from 'pg';
 import { getKolkataDateString } from '@/lib/dates';
+import { scoreDealerCandidates } from '@/lib/intelligence/local/dealer-resolver';
 import type { CustomerRecord, ProductRecord } from '@/lib/intelligence/resolver';
+import { trigramSimilarity } from '@/lib/intelligence/trigram';
 import { normalizeLookupKey } from '@/lib/normalize';
 import type { SavedOrderSnapshot } from './formatters';
 import { loadSavedOrderById } from './confirm';
@@ -415,6 +417,156 @@ export async function searchWorkspaceCustomers(
     hasMore && last ? encodeCursor([last.name, last.locality, last.id]) : null;
 
   return { items, nextCursor };
+}
+
+export interface CustomerDuplicateCheckResult {
+  exactDuplicate: CustomerRecord | null;
+  potentialDuplicates: CustomerRecord[];
+}
+
+export interface CreateCustomerInput {
+  name: string;
+  locality: string;
+  defaultAddress?: string | null;
+  discountBps?: number;
+  confirmDuplicate?: boolean;
+}
+
+export type CreateCustomerOutcome =
+  | { status: 'created'; customer: CustomerRecord }
+  | { status: 'exact_duplicate'; existingCustomer: CustomerRecord }
+  | { status: 'potential_duplicate'; potentialDuplicates: CustomerRecord[] };
+
+export async function checkWorkspaceCustomerDuplicates(
+  client: PoolClient,
+  workspaceId: string,
+  name: string,
+  locality: string,
+): Promise<CustomerDuplicateCheckResult> {
+  const nameKey = normalizeLookupKey(name);
+  const localityKey = normalizeLookupKey(locality);
+  const activeCustomers = await listActiveWorkspaceCustomers(client, workspaceId);
+
+  if (!nameKey) {
+    return { exactDuplicate: null, potentialDuplicates: [] };
+  }
+
+  const exactDuplicate =
+    localityKey !== ''
+      ? activeCustomers.find(
+          (c) =>
+            c.nameKey === nameKey &&
+            normalizeLookupKey(c.locality) === localityKey,
+        ) ?? null
+      : null;
+
+  const fullQuery = locality ? `${name} ${locality}` : name;
+  const scoredPotentials = activeCustomers
+    .filter((c) => c.id !== exactDuplicate?.id)
+    .map((c) => {
+      const dealerScore = scoreDealerCandidates(name, [c], fullQuery).score;
+      const trigram = trigramSimilarity(nameKey, c.nameKey);
+      const sameName = c.nameKey === nameKey;
+      const isPotential = sameName || dealerScore >= 70 || trigram >= 0.45;
+      return {
+        customer: c,
+        rank: (sameName ? 200 : 0) + Math.max(dealerScore, Math.round(trigram * 100)),
+        isPotential,
+      };
+    })
+    .filter((entry) => entry.isPotential)
+    .sort((a, b) => b.rank - a.rank || a.customer.name.localeCompare(b.customer.name))
+    .slice(0, 5)
+    .map((entry) => entry.customer);
+
+  return {
+    exactDuplicate,
+    potentialDuplicates: scoredPotentials,
+  };
+}
+
+export async function createWorkspaceCustomer(
+  client: PoolClient,
+  workspaceId: string,
+  input: CreateCustomerInput,
+): Promise<CreateCustomerOutcome> {
+  const cleanName = input.name.normalize('NFKC').trim().replace(/\s+/g, ' ');
+  const cleanLocality = input.locality.normalize('NFKC').trim().replace(/\s+/g, ' ');
+  const nameKey = normalizeLookupKey(cleanName);
+  const cleanAddress = input.defaultAddress?.normalize('NFKC').trim() || null;
+  const discountBps = Math.min(10_000, Math.max(0, Math.trunc(input.discountBps ?? 0)));
+
+  const dupCheck = await checkWorkspaceCustomerDuplicates(
+    client,
+    workspaceId,
+    cleanName,
+    cleanLocality,
+  );
+  if (dupCheck.exactDuplicate) {
+    return {
+      status: 'exact_duplicate',
+      existingCustomer: dupCheck.exactDuplicate,
+    };
+  }
+  if (!input.confirmDuplicate && dupCheck.potentialDuplicates.length > 0) {
+    return {
+      status: 'potential_duplicate',
+      potentialDuplicates: dupCheck.potentialDuplicates,
+    };
+  }
+
+  try {
+    const res = await client.query<{
+      id: string;
+      name: string;
+      name_key: string;
+      locality: string;
+      default_address: string | null;
+      discount_bps: number;
+      active: boolean;
+    }>(
+      `INSERT INTO orderflow.customers (
+         workspace_id, name, name_key, locality, default_address, discount_bps, active
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, true)
+       RETURNING id, name, name_key, locality, default_address, discount_bps, active`,
+      [workspaceId, cleanName, nameKey, cleanLocality, cleanAddress, discountBps],
+    );
+
+    const row = res.rows[0]!;
+    return {
+      status: 'created',
+      customer: {
+        id: row.id,
+        name: row.name,
+        nameKey: row.name_key,
+        locality: row.locality,
+        defaultAddress: row.default_address,
+        discountBps: row.discount_bps,
+        active: row.active,
+      },
+    };
+  } catch (err) {
+    const pgCode =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : null;
+    if (pgCode === '23505') {
+      const retryCheck = await checkWorkspaceCustomerDuplicates(
+        client,
+        workspaceId,
+        cleanName,
+        cleanLocality,
+      );
+      if (retryCheck.exactDuplicate) {
+        return {
+          status: 'exact_duplicate',
+          existingCustomer: retryCheck.exactDuplicate,
+        };
+      }
+    }
+    throw err;
+  }
 }
 
 export async function getWorkspaceOrderById(

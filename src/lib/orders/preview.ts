@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { isValidIsoDate, parseDeliveryTimeText } from '@/lib/dates';
 import { computeOrderTotals, MAX_LINE_QUANTITY, MAX_ORDER_LINES } from '@/lib/money';
-import { isUnitCompatible } from '@/lib/normalize';
+import { isMeasurementUnit, isUnitCompatible, resolveProductUnitConversion } from '@/lib/normalize';
 import {
   createSignedPreviewToken,
   type ReviewedOrderContent,
@@ -147,7 +147,7 @@ export async function buildOrderPreview(
       issues.push({
         code: 'INVALID_DELIVERY_DATE',
         field: 'deliveryDate',
-        message: 'Enter a valid delivery date.',
+        message: 'Please enter a valid delivery date.',
       });
     } else {
       deliveryDate = input.deliveryDate.trim();
@@ -162,7 +162,7 @@ export async function buildOrderPreview(
       issues.push({
         code: 'DELIVERY_TIME_AMPM',
         field: 'deliveryTime',
-        message: timeRes.message ?? 'Clarify AM or PM for delivery time.',
+        message: timeRes.message ?? 'Please specify AM or PM for the delivery time.',
       });
     }
   }
@@ -177,7 +177,7 @@ export async function buildOrderPreview(
     issues.push({
       code: 'DELIVERY_ADDRESS_REQUIRED',
       field: 'deliveryAddress',
-      message: 'Enter a delivery address or select a customer address.',
+      message: 'Please enter a delivery address or select a customer with an address.',
     });
   }
 
@@ -186,13 +186,13 @@ export async function buildOrderPreview(
     issues.push({
       code: 'NO_LINES',
       field: 'lines',
-      message: 'Add at least one product line.',
+      message: 'Please add at least one item to the order.',
     });
   } else if (input.lines.length > MAX_ORDER_LINES) {
     issues.push({
       code: 'TOO_MANY_LINES',
       field: 'lines',
-      message: `Maximum ${MAX_ORDER_LINES} lines allowed per order.`,
+      message: `You can add up to ${MAX_ORDER_LINES} items per order.`,
     });
   }
 
@@ -264,13 +264,13 @@ export async function buildOrderPreview(
       lineIssues.push({
         code: 'MISSING_PRODUCT',
         lineIndex: i,
-        message: 'Choose a product for this line.',
+        message: 'Please choose a product for this item.',
       });
     } else if (!prod || !prod.active) {
       lineIssues.push({
         code: 'INVALID_PRODUCT',
         lineIndex: i,
-        message: 'Selected product is unavailable in this workspace.',
+        message: 'This item is no longer available — please choose another.',
       });
     }
 
@@ -279,26 +279,63 @@ export async function buildOrderPreview(
         lineIssues.push({
           code: 'DUPLICATE_SKU',
           lineIndex: i,
-          message: `Duplicate SKU (${prod.sku}). Merge quantities or remove duplicate row.`,
+          message: `${prod.name} is added twice — combine the quantities or remove one.`,
         });
       } else {
         seenSkus.set(prod.id, i);
       }
 
       if (rawLine.unitText) {
-        const unitCheck = isUnitCompatible(rawLine.unitText, prod.sellUnit);
-        if (!unitCheck.compatible) {
+        if (isMeasurementUnit(rawLine.unitText) && rawLine.quantity !== null) {
+          const conv = resolveProductUnitConversion({
+            quantityText: String(rawLine.quantity),
+            parsedQuantity: rawLine.quantity,
+            unitText: rawLine.unitText,
+            sellUnit: prod.sellUnit,
+            variantLabel: prod.variantLabel,
+            productName: prod.name,
+          });
+          if (conv?.status === 'incompatible') {
+            lineIssues.push({
+              code: 'INCOMPATIBLE_UNIT',
+              lineIndex: i,
+              message: conv.message,
+            });
+          } else if (!conv) {
+            const unitCheck = isUnitCompatible(rawLine.unitText, prod.sellUnit);
+            if (!unitCheck.compatible) {
+              lineIssues.push({
+                code: 'INCOMPATIBLE_UNIT',
+                lineIndex: i,
+                message: unitCheck.message ?? `Specify quantity in ${prod.sellUnit}s.`,
+              });
+            }
+          }
+        } else if (isMeasurementUnit(rawLine.unitText) && rawLine.quantity === null) {
           lineIssues.push({
             code: 'INCOMPATIBLE_UNIT',
             lineIndex: i,
-            message: unitCheck.message ?? `Specify quantity in ${prod.sellUnit}s.`,
+            message: `${prod.name} is sold in ${prod.variantLabel} ${prod.sellUnit}s. Enter a quantity in ${prod.sellUnit}s or pick another item.`,
           });
+        } else {
+          const unitCheck = isUnitCompatible(rawLine.unitText, prod.sellUnit);
+          if (!unitCheck.compatible) {
+            lineIssues.push({
+              code: 'INCOMPATIBLE_UNIT',
+              lineIndex: i,
+              message: unitCheck.message ?? `Specify quantity in ${prod.sellUnit}s.`,
+            });
+          }
         }
       }
     }
 
     const qty = rawLine.quantity;
-    if (qty === null || !Number.isInteger(qty) || qty < 1 || qty > MAX_LINE_QUANTITY) {
+    const hasUnitIssue = lineIssues.some((li) => li.code === 'INCOMPATIBLE_UNIT');
+    if (
+      !(hasUnitIssue && qty === null) &&
+      (qty === null || !Number.isInteger(qty) || qty < 1 || qty > MAX_LINE_QUANTITY)
+    ) {
       lineIssues.push({
         code: 'INVALID_QUANTITY',
         lineIndex: i,
@@ -311,13 +348,13 @@ export async function buildOrderPreview(
         lineIssues.push({
           code: 'MISSING_STOCK',
           lineIndex: i,
-          message: 'Stock balance is missing for this product.',
+          message: 'Stock count is missing for this item.',
         });
       } else if (qty !== null && Number.isInteger(qty) && qty >= 1 && qty > prod.onHand) {
         lineIssues.push({
           code: 'INSUFFICIENT_STOCK',
           lineIndex: i,
-          message: `${prod.onHand} ${prod.sellUnit}s available. You requested ${qty}.`,
+          message: `Only ${prod.onHand} ${prod.sellUnit}s available (you entered ${qty}).`,
         });
       }
     }

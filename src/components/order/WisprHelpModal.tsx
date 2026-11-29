@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { InfoCircleIcon } from '../AlertIcons';
 
 interface WisprHelpModalProps {
   open: boolean;
@@ -61,7 +62,7 @@ export function WisprHelpModal({ open, onClose }: WisprHelpModalProps) {
         </div>
 
         <ol style={{ margin: 0, paddingLeft: '20px' }} className="stack-16">
-          <li>Click or focus the Order instruction field (or a row correction field).</li>
+          <li>Click or focus the Order instruction field (or an item correction field).</li>
           <li>Hold or press your configured Wispr Flow shortcut on Windows.</li>
           <li>Speak the customer, items, quantities, units, discount, and delivery instructions in English, Hindi, or Hinglish.</li>
           <li>Release or finish dictation so Wispr Flow inserts the text at your cursor.</li>
@@ -69,7 +70,8 @@ export function WisprHelpModal({ open, onClose }: WisprHelpModalProps) {
         </ol>
 
         <div className="alert alert-info">
-          <span>
+          <InfoCircleIcon />
+          <span className="alert-body">
             If nothing appears: verify Wispr Flow is running, microphone permissions are allowed in Windows, and your Flow shortcut and language settings (English / Hindi / Hinglish) are active. You can always type or edit directly with the keyboard.
           </span>
         </div>

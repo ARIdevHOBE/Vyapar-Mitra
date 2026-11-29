@@ -67,6 +67,7 @@ function buildSystemInstruction(): string {
     '4. For discountRequest: use "usual" if the speaker asks for usual/regular/standard discount; "none" if no discount is requested; "other" if they ask for a specific percentage, flat rupee discount, free items, or custom rate.',
     '5. For intent: use "create" for a new order basket; "amend" for correcting, replacing, adding to, or removing from an existing draft line; "unsupported" for requests to send WhatsApp/SMS, cancel a saved order, check shipment tracking, or change a price, or if conflicting actions cannot be resolved.',
     '6. Keep scalar fields null when absent, and empty arrays [] when absent. Never output extra keys.',
+    '7. When an item mentions a weight or volume (such as "3 kg dal", "400 g haldi", "2 litres oil"), extract quantityText ("3", "400", "2") and unitText ("kg", "g", "litres") separately from productText.',
   ].join('\n');
 }
 

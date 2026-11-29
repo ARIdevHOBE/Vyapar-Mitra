@@ -2,6 +2,7 @@
 
 import { useRef, useState, type FormEvent } from 'react';
 import type { CustomerRecord } from '@/lib/intelligence/resolver';
+import { CloseIcon, ErrorCircleIcon } from './AlertIcons';
 
 interface CustomersListClientProps {
   initialItems: CustomerRecord[];
@@ -65,7 +66,7 @@ export function CustomersListClient({
       <div>
         <h1 className="page-title">Customers</h1>
         <p className="muted-text" style={{ margin: 0 }}>
-          Read-only workspace customers, localities, default addresses, and usual discounts.
+          Workspace customers, localities, default addresses, and usual discounts.
         </p>
       </div>
 
@@ -101,8 +102,16 @@ export function CustomersListClient({
 
       {error && (
         <div className="alert alert-danger" role="alert">
-          <span aria-hidden="true">!</span>
-          <span>{error}</span>
+          <ErrorCircleIcon />
+          <span className="alert-body">{error}</span>
+          <button
+            type="button"
+            className="alert-close"
+            aria-label="Dismiss error"
+            onClick={() => setError(null)}
+          >
+            <CloseIcon />
+          </button>
         </div>
       )}
 

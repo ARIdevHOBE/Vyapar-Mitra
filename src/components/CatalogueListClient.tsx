@@ -3,6 +3,7 @@
 import { useRef, useState, type FormEvent } from 'react';
 import type { ProductRecord } from '@/lib/intelligence/resolver';
 import { formatInrPaise } from '@/lib/money';
+import { CloseIcon, ErrorCircleIcon } from './AlertIcons';
 
 interface CatalogueListClientProps {
   initialItems: ProductRecord[];
@@ -102,8 +103,16 @@ export function CatalogueListClient({
 
       {error && (
         <div className="alert alert-danger" role="alert">
-          <span aria-hidden="true">!</span>
-          <span>{error}</span>
+          <ErrorCircleIcon />
+          <span className="alert-body">{error}</span>
+          <button
+            type="button"
+            className="alert-close"
+            aria-label="Dismiss error"
+            onClick={() => setError(null)}
+          >
+            <CloseIcon />
+          </button>
         </div>
       )}
 

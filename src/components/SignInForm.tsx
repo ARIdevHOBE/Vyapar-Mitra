@@ -2,6 +2,7 @@
 
 import { useSearchParams } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
+import { CloseIcon, ErrorCircleIcon } from './AlertIcons';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 
 function sanitizeNextPath(raw: string | null): string {
@@ -77,8 +78,16 @@ export function SignInForm() {
 
           {errorMessage && (
             <div className="alert alert-danger" role="alert">
-              <span aria-hidden="true">!</span>
-              <span>{errorMessage}</span>
+              <ErrorCircleIcon />
+              <span className="alert-body">{errorMessage}</span>
+              <button
+                type="button"
+                className="alert-close"
+                aria-label="Dismiss error"
+                onClick={() => setErrorMessage(null)}
+              >
+                <CloseIcon />
+              </button>
             </div>
           )}
 
@@ -86,6 +95,7 @@ export function SignInForm() {
             <div>
               <label htmlFor="signin-email" className="label-text">
                 Email
+                <span className="required-star" aria-hidden="true">*</span>
               </label>
               <input
                 id="signin-email"
@@ -102,6 +112,7 @@ export function SignInForm() {
             <div>
               <label htmlFor="signin-password" className="label-text">
                 Password
+                <span className="required-star" aria-hidden="true">*</span>
               </label>
               <input
                 id="signin-password"

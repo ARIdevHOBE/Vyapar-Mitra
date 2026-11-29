@@ -9,6 +9,7 @@ import {
   formatOrderTimestampKolkata,
   type SavedOrderSnapshot,
 } from '@/lib/orders/formatters';
+import { CheckCircleIcon, CloseIcon, ErrorCircleIcon } from './AlertIcons';
 
 interface OrderDetailClientProps {
   order: SavedOrderSnapshot;
@@ -46,8 +47,8 @@ export function OrderDetailClient({ order, justConfirmed }: OrderDetailClientPro
     <div className="stack-24">
       {justConfirmed && (
         <div className="alert alert-success no-print" role="status" aria-live="polite">
-          <span aria-hidden="true">✓</span>
-          <div>
+          <CheckCircleIcon />
+          <div className="alert-body">
             <strong>Order confirmed</strong> — Reference{' '}
             <span className="tabular">{order.id}</span>
           </div>
@@ -77,14 +78,26 @@ export function OrderDetailClient({ order, justConfirmed }: OrderDetailClientPro
 
       {copyStatus === 'copied' && (
         <div className="alert alert-success no-print" role="status" aria-live="polite">
-          <span>Confirmation draft copied to clipboard.</span>
+          <CheckCircleIcon />
+          <span className="alert-body">Confirmation draft copied to clipboard.</span>
+          <button
+            type="button"
+            className="alert-close"
+            aria-label="Dismiss notice"
+            onClick={() => setCopyStatus('idle')}
+          >
+            <CloseIcon />
+          </button>
         </div>
       )}
 
       {copyStatus === 'fallback' && (
         <div className="card stack-16 no-print">
-          <div className="alert alert-warning" role="status">
-            <span>Clipboard access was denied. Copy the customer confirmation text below:</span>
+          <div className="alert alert-danger" role="status">
+            <ErrorCircleIcon />
+            <span className="alert-body">
+              Clipboard access was blocked. Copy the customer confirmation text below:
+            </span>
           </div>
           <label htmlFor="copy-fallback-text" className="label-text">
             Customer confirmation draft

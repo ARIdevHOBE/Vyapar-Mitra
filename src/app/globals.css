@@ -167,6 +167,12 @@ body {
   margin-bottom: 4px;
 }
 
+.required-star {
+  color: #DC2626;
+  margin-left: 3px;
+  font-weight: 700;
+}
+
 .muted-text {
   font-size: 14px;
   line-height: 1.45;
@@ -344,36 +350,88 @@ body {
 .alert {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 12px 16px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
+  gap: 12px;
+  padding: 14px 18px;
+  border-radius: 12px;
+  border: none;
   font-size: 14px;
   line-height: 1.45;
+  font-weight: 500;
+  color: #FFFFFF;
 }
 
-.alert-danger {
-  background: var(--danger-bg);
-  border-color: var(--danger-border);
-  color: var(--danger);
+.alert a {
+  color: #FFFFFF;
+  text-decoration: underline;
+  font-weight: 600;
 }
 
+.alert .btn-secondary {
+  background: #FFFFFF;
+  color: var(--text-primary);
+  border-color: transparent;
+}
+
+.alert .btn-secondary:hover:not(:disabled) {
+  background: #F1F5F9;
+}
+
+.alert .btn-primary {
+  background: #FFFFFF;
+  color: #1D4ED8;
+  border-color: transparent;
+}
+
+.alert .btn-primary:hover:not(:disabled) {
+  background: #EFF6FF;
+}
+
+.alert-danger,
 .alert-warning {
-  background: var(--warning-bg);
-  border-color: var(--warning-border);
-  color: var(--warning);
+  background: #F25454;
+  color: #FFFFFF;
+}
+
+.alert-danger .btn-primary,
+.alert-warning .btn-primary {
+  color: #B91C1C;
 }
 
 .alert-success {
-  background: var(--success-bg);
-  border-color: var(--success-border);
-  color: var(--success);
+  background: #36C254;
+  color: #FFFFFF;
 }
 
 .alert-info {
-  background: #EFF6FF;
-  border-color: #BFDBFE;
-  color: #1E3A8A;
+  background: #328AF1;
+  color: #FFFFFF;
+}
+
+.alert-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.alert-close {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #FFFFFF;
+  cursor: pointer;
+  opacity: 0.9;
+}
+
+.alert-close:hover {
+  background: rgba(255, 255, 255, 0.2);
+  opacity: 1;
 }
 
 .badge {

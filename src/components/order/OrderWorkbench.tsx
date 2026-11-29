@@ -12,7 +12,9 @@ import type {
   ProposedDraftLine,
 } from '@/lib/intelligence/resolver';
 import { formatInrPaise, MAX_LINE_QUANTITY, MAX_ORDER_LINES } from '@/lib/money';
-import type { PreviewResult } from '@/lib/orders/preview';
+import { resolveProductUnitConversion } from '@/lib/normalize';
+import type { PreviewLineView, PreviewResult } from '@/lib/orders/preview';
+import { CloseIcon, ErrorCircleIcon, InfoCircleIcon } from '../AlertIcons';
 import { WisprHelpModal } from './WisprHelpModal';
 
 interface OrderWorkbenchProps {
@@ -52,23 +54,31 @@ interface ExtractionMetaBanner {
   elapsedMs: number;
 }
 
-function WarningTriangle() {
-  return (
-    <svg
-      width="18"
-      height="18"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.2"
-      aria-hidden="true"
-      style={{ flexShrink: 0, marginTop: '2px' }}
-    >
-      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
-      <line x1="12" y1="9" x2="12" y2="13" />
-      <line x1="12" y1="17" x2="12.01" y2="17" />
-    </svg>
-  );
+function mergeDisplayLineIssues(
+  lineIssues: ProposedDraftLine['issues'],
+  serverIssues: PreviewLineView['issues'] | undefined,
+  quantity: number | null,
+): Array<{ code: string; message: string }> {
+  const byCode = new Map<string, string>();
+  for (const li of lineIssues) {
+    if (!byCode.has(li.code)) {
+      byCode.set(li.code, li.message);
+    }
+  }
+  if (serverIssues) {
+    for (const si of serverIssues) {
+      // Keep the client's specific spoken-unit mismatch explanation if already present.
+      if (si.code === 'INCOMPATIBLE_UNIT' && byCode.has('INCOMPATIBLE_UNIT')) {
+        continue;
+      }
+      byCode.set(si.code, si.message);
+    }
+  }
+  if (byCode.has('INCOMPATIBLE_UNIT') && quantity === null) {
+    byCode.delete('INVALID_QUANTITY');
+    byCode.delete('MISSING_QUANTITY');
+  }
+  return Array.from(byCode.entries()).map(([code, message]) => ({ code, message }));
 }
 
 export function OrderWorkbench({
@@ -90,6 +100,16 @@ export function OrderWorkbench({
   const [customerCandidates, setCustomerCandidates] = useState<CustomerRecord[]>(initialCustomers);
   const [customerSearchQuery, setCustomerSearchQuery] = useState('');
   const [showCustomerSearch, setShowCustomerSearch] = useState(false);
+  const [extractedCustomerName, setExtractedCustomerName] = useState<string | null>(null);
+  const [addCustomerOpen, setAddCustomerOpen] = useState(false);
+  const [newCustName, setNewCustName] = useState('');
+  const [newCustLocality, setNewCustLocality] = useState('');
+  const [newCustAddress, setNewCustAddress] = useState('');
+  const [newCustDiscountPct, setNewCustDiscountPct] = useState('0');
+  const [newCustBusy, setNewCustBusy] = useState(false);
+  const [newCustError, setNewCustError] = useState<string | null>(null);
+  const [newCustExactDuplicate, setNewCustExactDuplicate] = useState<CustomerRecord | null>(null);
+  const [newCustPotentialDuplicates, setNewCustPotentialDuplicates] = useState<CustomerRecord[]>([]);
 
   const [lines, setLines] = useState<ProposedDraftLine[]>([]);
   const [activeCorrectionIndex, setActiveCorrectionIndex] = useState<number | null>(null);
@@ -129,6 +149,8 @@ export function OrderWorkbench({
   // Refs for focus management & out-of-order race safety
   const instructionRef = useRef<HTMLTextAreaElement | null>(null);
   const correctionInputRef = useRef<HTMLInputElement | null>(null);
+  const newCustomerNameRef = useRef<HTMLInputElement | null>(null);
+  const newCustomerLocalityRef = useRef<HTMLInputElement | null>(null);
   const extractRevisionRef = useRef(0);
   const previewRevisionRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -290,10 +312,17 @@ export function OrderWorkbench({
       const c = applied.customerResolution.customer;
       setSelectedCustomerId(c.id);
       setCustomerConfidence(applied.customerResolution.confidenceScore ?? null);
+      setExtractedCustomerName(null);
+      setAddCustomerOpen(false);
       setDeliveryAddress(applied.deliveryAddress ?? c.defaultAddress ?? '');
     } else if (applied.customerResolution) {
       setSelectedCustomerId(null);
       setCustomerConfidence(applied.customerResolution.confidenceScore ?? null);
+      setExtractedCustomerName(applied.customerResolution.extractedCustomerText ?? null);
+      setAddCustomerOpen(false);
+      setNewCustError(null);
+      setNewCustExactDuplicate(null);
+      setNewCustPotentialDuplicates([]);
       if (applied.customerResolution.candidates.length > 0) {
         setCustomerCandidates((prev) => {
           const map = new Map(prev.map((x) => [x.id, x]));
@@ -489,6 +518,47 @@ export function OrderWorkbench({
     setLines((prev) =>
       prev.map((line, idx) => {
         if (idx !== rowIndex) return line;
+
+        let nextQuantity = line.quantity;
+        let nextUnitText: string | null = product.sellUnit;
+        let nextIssues: ProposedDraftLine['issues'] = [];
+        let nextUnitConversion: ProposedDraftLine['unitConversion'] | undefined;
+
+        if (line.unitText && line.quantityText?.trim()) {
+          const conv = resolveProductUnitConversion({
+            quantityText: line.quantityText,
+            parsedQuantity: line.quantity,
+            unitText: line.unitText,
+            sellUnit: product.sellUnit,
+            variantLabel: product.variantLabel,
+            productName: product.name,
+          });
+          if (conv?.status === 'exact') {
+            nextQuantity = conv.quantity;
+            nextUnitText = conv.sellUnit;
+            if (conv.convertedFromLabel) {
+              nextUnitConversion = {
+                convertedFromLabel: conv.convertedFromLabel,
+                packageDisplayLabel: product.variantLabel,
+                suggestedQuantities: [],
+              };
+            }
+          } else if (conv?.status === 'incompatible') {
+            nextQuantity = null;
+            nextUnitText = line.unitText;
+            nextIssues = [{ code: 'INCOMPATIBLE_UNIT', message: conv.message }];
+            nextUnitConversion = {
+              packageDisplayLabel: conv.packageDisplayLabel,
+              spokenMeasureLabel: conv.spokenMeasureLabel,
+              suggestedQuantities: conv.suggestedQuantities,
+            };
+          }
+        }
+
+        if (nextQuantity === null && nextIssues.length === 0) {
+          nextQuantity = 1;
+        }
+
         return {
           ...line,
           productId: product.id,
@@ -498,8 +568,10 @@ export function OrderWorkbench({
           sellUnit: product.sellUnit,
           unitPricePaise: product.unitPricePaise,
           onHand: product.onHand,
-          unitText: product.sellUnit,
-          issues: [],
+          quantity: nextQuantity,
+          unitText: nextUnitText,
+          unitConversion: nextUnitConversion,
+          issues: nextIssues,
         };
       }),
     );
@@ -509,21 +581,47 @@ export function OrderWorkbench({
     }
   }
 
-  function updateRowQuantity(rowIndex: number, rawValue: string) {
-    const parsed = rawValue.trim() === '' ? null : Number(rawValue);
+  function applySellingUnitQuantity(rowIndex: number, quantity: number) {
     setLines((prev) =>
       prev.map((line, idx) => {
         if (idx !== rowIndex) return line;
         return {
           ...line,
-          quantity:
-            parsed !== null && Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_LINE_QUANTITY
-              ? parsed
-              : parsed !== null && Number.isFinite(parsed)
-                ? Math.trunc(parsed)
-                : null,
+          quantity,
+          unitText: line.sellUnit ?? line.unitText,
+          unitConversion: undefined,
           issues: line.issues.filter(
             (i) =>
+              i.code !== 'INCOMPATIBLE_UNIT' &&
+              i.code !== 'INVALID_QUANTITY' &&
+              i.code !== 'MISSING_QUANTITY' &&
+              i.code !== 'INSUFFICIENT_STOCK',
+          ),
+        };
+      }),
+    );
+  }
+
+  function updateRowQuantity(rowIndex: number, rawValue: string) {
+    const parsed = rawValue.trim() === '' ? null : Number(rawValue);
+    setLines((prev) =>
+      prev.map((line, idx) => {
+        if (idx !== rowIndex) return line;
+        const nextQty =
+          parsed !== null && Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_LINE_QUANTITY
+            ? parsed
+            : parsed !== null && Number.isFinite(parsed)
+              ? Math.trunc(parsed)
+              : null;
+        return {
+          ...line,
+          quantity: nextQty,
+          unitText: nextQty !== null && line.sellUnit ? line.sellUnit : line.unitText,
+          unitConversion:
+            nextQty !== null ? undefined : line.unitConversion,
+          issues: line.issues.filter(
+            (i) =>
+              i.code !== 'INCOMPATIBLE_UNIT' &&
               i.code !== 'INVALID_QUANTITY' &&
               i.code !== 'MISSING_QUANTITY' &&
               i.code !== 'INSUFFICIENT_STOCK',
@@ -596,6 +694,171 @@ export function OrderWorkbench({
     }
   }
 
+  function selectExistingCustomer(
+    c: CustomerRecord,
+    options?: { forceDefaultAddress?: boolean },
+  ) {
+    const prevDefaultAddress = selectedCustomer?.defaultAddress?.trim() ?? '';
+    const nextDefaultAddress = c.defaultAddress?.trim() ?? '';
+
+    setSelectedCustomerId(c.id);
+    setCustomerConfidence(null);
+    setCustomerCandidates((prev) => {
+      if (prev.some((x) => x.id === c.id)) return prev;
+      return [c, ...prev];
+    });
+    if (options?.forceDefaultAddress) {
+      if (nextDefaultAddress) {
+        setDeliveryAddress(nextDefaultAddress);
+        setBasketIssues((prev) => prev.filter((i) => i.field !== 'deliveryAddress'));
+      }
+    } else if (
+      nextDefaultAddress &&
+      (!deliveryAddress.trim() || deliveryAddress.trim() === prevDefaultAddress)
+    ) {
+      setDeliveryAddress(nextDefaultAddress);
+      setBasketIssues((prev) => prev.filter((i) => i.field !== 'deliveryAddress'));
+    }
+    setShowCustomerSearch(false);
+    setAddCustomerOpen(false);
+    setExtractedCustomerName(null);
+    setNewCustError(null);
+    setNewCustExactDuplicate(null);
+    setNewCustPotentialDuplicates([]);
+    setBasketIssues((prev) => prev.filter((i) => i.field !== 'customer'));
+  }
+
+  function openAddCustomerForm(prefillName?: string | null) {
+    const initialName = (prefillName ?? extractedCustomerName ?? customerSearchQuery ?? '').trim();
+    const isPreviousCustomerDefault =
+      Boolean(selectedCustomer?.defaultAddress?.trim()) &&
+      deliveryAddress.trim() === selectedCustomer?.defaultAddress?.trim();
+    setNewCustName(initialName);
+    setNewCustLocality('');
+    setNewCustAddress(isPreviousCustomerDefault ? '' : deliveryAddress.trim());
+    setNewCustDiscountPct('0');
+    setNewCustError(null);
+    setNewCustExactDuplicate(null);
+    setNewCustPotentialDuplicates([]);
+    setAddCustomerOpen(true);
+    requestAnimationFrame(() => {
+      if (initialName) {
+        newCustomerLocalityRef.current?.focus();
+      } else {
+        newCustomerNameRef.current?.focus();
+      }
+    });
+  }
+
+  async function handleSaveNewCustomer(confirmDuplicate = false) {
+    const cleanName = newCustName.trim();
+    const cleanLocality = newCustLocality.trim();
+    const cleanAddress = newCustAddress.trim();
+    const parsedDiscount = newCustDiscountPct.trim() === '' ? 0 : Number(newCustDiscountPct);
+
+    if (!cleanName) {
+      setNewCustError('Enter a customer name.');
+      newCustomerNameRef.current?.focus();
+      return;
+    }
+    if (!cleanLocality) {
+      setNewCustError('Enter a locality or market area.');
+      newCustomerLocalityRef.current?.focus();
+      return;
+    }
+    if (!Number.isFinite(parsedDiscount) || parsedDiscount < 0 || parsedDiscount > 100) {
+      setNewCustError('Usual discount must be between 0% and 100%.');
+      return;
+    }
+
+    const discountBps = Math.round(parsedDiscount * 100);
+    setNewCustBusy(true);
+    setNewCustError(null);
+
+    try {
+      if (!confirmDuplicate) {
+        const checkParams = new URLSearchParams({
+          checkName: cleanName,
+          locality: cleanLocality,
+        });
+        const checkRes = await fetch(`/api/customers?${checkParams.toString()}`, {
+          cache: 'no-store',
+        });
+        if (checkRes.status === 401) {
+          router.push(`/signin?next=${encodeURIComponent('/orders/new')}`);
+          return;
+        }
+        if (checkRes.ok) {
+          const checkData = (await checkRes.json()) as {
+            exactDuplicate: CustomerRecord | null;
+            potentialDuplicates: CustomerRecord[];
+          };
+          if (checkData.exactDuplicate) {
+            setNewCustExactDuplicate(checkData.exactDuplicate);
+            setNewCustPotentialDuplicates([]);
+            setNewCustError(
+              `Customer "${checkData.exactDuplicate.name}" in "${checkData.exactDuplicate.locality}" already exists.`,
+            );
+            return;
+          }
+          if (checkData.potentialDuplicates.length > 0) {
+            setNewCustExactDuplicate(null);
+            setNewCustPotentialDuplicates(checkData.potentialDuplicates);
+            return;
+          }
+        }
+      }
+
+      const res = await fetch('/api/customers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: cleanName,
+          locality: cleanLocality,
+          defaultAddress: cleanAddress || null,
+          discountBps,
+          confirmDuplicate,
+        }),
+      });
+
+      if (res.status === 401) {
+        router.push(`/signin?next=${encodeURIComponent('/orders/new')}`);
+        return;
+      }
+
+      const data = (await res.json()) as {
+        customer?: CustomerRecord;
+        existingCustomer?: CustomerRecord;
+        potentialDuplicates?: CustomerRecord[];
+        error?: { code?: string; message?: string };
+      };
+
+      if (res.status === 409 && data.existingCustomer) {
+        setNewCustExactDuplicate(data.existingCustomer);
+        setNewCustPotentialDuplicates([]);
+        setNewCustError(data.error?.message ?? 'Customer already exists in this locality.');
+        return;
+      }
+
+      if (res.status === 409 && data.potentialDuplicates) {
+        setNewCustExactDuplicate(null);
+        setNewCustPotentialDuplicates(data.potentialDuplicates);
+        return;
+      }
+
+      if (!res.ok || !data.customer) {
+        setNewCustError(data.error?.message ?? 'Could not save customer.');
+        return;
+      }
+
+      selectExistingCustomer(data.customer, { forceDefaultAddress: true });
+    } catch {
+      setNewCustError('Connection error while saving customer.');
+    } finally {
+      setNewCustBusy(false);
+    }
+  }
+
   function handleDiscardDraft() {
     if (
       isDirty &&
@@ -623,6 +886,11 @@ export function OrderWorkbench({
     setBasketIssues([]);
     setExtractionMeta(null);
     setCustomerConfidence(null);
+    setExtractedCustomerName(null);
+    setAddCustomerOpen(false);
+    setNewCustError(null);
+    setNewCustExactDuplicate(null);
+    setNewCustPotentialDuplicates([]);
     setPreview(null);
     setConfirmError(null);
     setLastConfirmToken(null);
@@ -640,10 +908,18 @@ export function OrderWorkbench({
           i.code === 'UNKNOWN_CUSTOMER' ||
           i.code === 'MISSING_CUSTOMER',
       );
+      let custMessage = 'Please select a customer for this order.';
+      if (custBasketIssue?.code === 'UNKNOWN_CUSTOMER' && extractedCustomerName) {
+        custMessage = `Customer “${extractedCustomerName}” isn’t in your list — select a customer or add them.`;
+      } else if (custBasketIssue?.code === 'AMBIGUOUS_CUSTOMER') {
+        custMessage = `Multiple customers match${extractedCustomerName ? ` “${extractedCustomerName}”` : ''} — please choose the right one.`;
+      } else if (custBasketIssue?.message) {
+        custMessage = custBasketIssue.message;
+      }
       out.push({
         id: 'issue-customer',
         targetId: 'customer-section',
-        message: custBasketIssue?.message ?? 'Select a customer.',
+        message: custMessage,
       });
     }
 
@@ -651,7 +927,7 @@ export function OrderWorkbench({
       out.push({
         id: 'issue-discount',
         targetId: 'discount-section',
-        message: 'Select authorized usual discount or no discount.',
+        message: 'Choose the customer’s usual discount or no discount.',
       });
     }
 
@@ -661,7 +937,7 @@ export function OrderWorkbench({
         targetId: 'delivery-date-input',
         message:
           basketIssues.find((i) => i.code === 'DELIVERY_DATE_REVIEW')?.message ??
-          'Confirm delivery date.',
+          'Please confirm the delivery date.',
       });
     }
 
@@ -671,23 +947,38 @@ export function OrderWorkbench({
         targetId: 'delivery-time-input',
         message:
           basketIssues.find((i) => i.code === 'DELIVERY_TIME_AMPM')?.message ??
-          'Clarify AM or PM for delivery time.',
+          'Please specify AM or PM for the delivery time.',
       });
     }
 
     lines.forEach((line, idx) => {
       const serverLine = preview?.lines[idx];
+      const itemLabel =
+        line.name ??
+        (line.productText.trim() ||
+          (line.originalMention !== 'Manual entry' ? line.originalMention.trim() : '') ||
+          `Item ${idx + 1}`);
+      const mergedIssues = mergeDisplayLineIssues(
+        line.issues,
+        serverLine?.issues,
+        line.quantity,
+      );
       const combinedMsgs = new Set<string>();
-      for (const li of line.issues) {
-        if (li.code === 'AMBIGUOUS_PRODUCT') {
-          combinedMsgs.add(`Row ${idx + 1}: Choose a variant (${line.originalMention})`);
+      for (const issue of mergedIssues) {
+        if (issue.code === 'AMBIGUOUS_PRODUCT') {
+          combinedMsgs.add(`Choose which “${line.originalMention}” item you want.`);
+        } else if (issue.code === 'UNKNOWN_PRODUCT') {
+          combinedMsgs.add(
+            line.originalMention === 'Manual entry'
+              ? `Choose a product for ${itemLabel}.`
+              : `Select a product for “${line.originalMention}”.`,
+          );
+        } else if (issue.code === 'MISSING_QUANTITY') {
+          combinedMsgs.add(`Enter a quantity for ${itemLabel}.`);
+        } else if (issue.code === 'DUPLICATE_SKU') {
+          combinedMsgs.add(`${itemLabel} is listed twice — combine quantities or remove one.`);
         } else {
-          combinedMsgs.add(`Row ${idx + 1}: ${li.message}`);
-        }
-      }
-      if (serverLine) {
-        for (const si of serverLine.issues) {
-          combinedMsgs.add(`Row ${idx + 1}: ${si.message}`);
+          combinedMsgs.add(`${itemLabel}: ${issue.message}`);
         }
       }
       if (combinedMsgs.size > 0) {
@@ -702,6 +993,10 @@ export function OrderWorkbench({
     if (preview && !preview.valid) {
       for (const pIssue of preview.issues) {
         if (pIssue.lineIndex === undefined) {
+          if (pIssue.field === 'customer' && !selectedCustomerId) continue;
+          if (pIssue.field === 'discount' && discountRequest === 'other') continue;
+          if (pIssue.field === 'deliveryDate' && dateNeedsConfirmation) continue;
+          if (pIssue.field === 'deliveryTime' && timeNeedsAmPm) continue;
           const targetId =
             pIssue.field === 'deliveryAddress'
               ? 'delivery-address-input'
@@ -724,6 +1019,7 @@ export function OrderWorkbench({
     return out;
   }, [
     selectedCustomerId,
+    extractedCustomerName,
     basketIssues,
     discountRequest,
     dateNeedsConfirmation,
@@ -911,15 +1207,16 @@ export function OrderWorkbench({
         <div aria-live="polite" role="status">
           {stage === 'extracting' && (
             <div className="alert alert-info">
-              <span>Finding customer and products…</span>
+              <InfoCircleIcon />
+              <span className="alert-body">Finding customer and items…</span>
             </div>
           )}
         </div>
 
         {captureError && (
           <div className="alert alert-danger" role="alert">
-            <WarningTriangle />
-            <div className="stack-16" style={{ gap: '8px' }}>
+            <ErrorCircleIcon />
+            <div className="alert-body stack-16" style={{ gap: '8px' }}>
               <span>{captureError}</span>
               <div className="row-wrap">
                 <button
@@ -938,6 +1235,14 @@ export function OrderWorkbench({
                 </button>
               </div>
             </div>
+            <button
+              type="button"
+              className="alert-close"
+              aria-label="Dismiss error"
+              onClick={() => setCaptureError(null)}
+            >
+              <CloseIcon />
+            </button>
           </div>
         )}
 
@@ -1014,9 +1319,9 @@ export function OrderWorkbench({
           {/* Issue Summary Banner */}
           {blockingIssues.length > 0 && (
             <div className="alert alert-warning" role="region" aria-label="Items needing review">
-              <WarningTriangle />
-              <div>
-                <strong>Resolve before confirming:</strong>
+              <ErrorCircleIcon />
+              <div className="alert-body">
+                <strong>Please check before confirming:</strong>
                 <ul style={{ margin: '6px 0 0', paddingLeft: '18px' }}>
                   {blockingIssues.map((issue) => (
                     <li key={issue.id}>
@@ -1040,8 +1345,8 @@ export function OrderWorkbench({
 
           {confirmError && (
             <div className="alert alert-danger" role="alert">
-              <WarningTriangle />
-              <div className="stack-16" style={{ gap: '8px' }}>
+              <ErrorCircleIcon />
+              <div className="alert-body stack-16" style={{ gap: '8px' }}>
                 <div>
                   <strong>{confirmError.message}</strong>
                   {confirmError.staleComparison && (
@@ -1073,6 +1378,14 @@ export function OrderWorkbench({
                   )}
                 </div>
               </div>
+              <button
+                type="button"
+                className="alert-close"
+                aria-label="Dismiss error"
+                onClick={() => setConfirmError(null)}
+              >
+                <CloseIcon />
+              </button>
             </div>
           )}
 
@@ -1103,6 +1416,11 @@ export function OrderWorkbench({
 
               {lines.map((line, idx) => {
                 const serverLine = preview?.lines[idx];
+                const mergedIssues = mergeDisplayLineIssues(
+                  line.issues,
+                  serverLine?.issues,
+                  line.quantity,
+                );
                 const resolvedProd = line.productId
                   ? productById.get(line.productId) ?? null
                   : null;
@@ -1117,9 +1435,18 @@ export function OrderWorkbench({
                   resolvedProd?.unitPricePaise ??
                   null;
 
-                const hasAmbiguousIssue = line.issues.some((i) => i.code === 'AMBIGUOUS_PRODUCT');
-                const hasAnyIssue =
-                  line.issues.length > 0 || (serverLine?.issues.length ?? 0) > 0;
+                const hasAmbiguousIssue = mergedIssues.some(
+                  (i) => i.code === 'AMBIGUOUS_PRODUCT',
+                );
+                const hasIncompatibleUnit = mergedIssues.some(
+                  (i) => i.code === 'INCOMPATIBLE_UNIT',
+                );
+                const unitSuggestions =
+                  line.unitConversion?.suggestedQuantities &&
+                  line.unitConversion.suggestedQuantities.length > 0
+                    ? line.unitConversion.suggestedQuantities
+                    : [{ quantity: 1 }];
+                const hasAnyIssue = mergedIssues.length > 0;
                 const isSearchOpen = Boolean(rowSearchOpen[line.clientLineId]);
                 const searchMatches =
                   rowSearchResults[line.clientLineId] ?? initialProducts;
@@ -1132,13 +1459,15 @@ export function OrderWorkbench({
                     tabIndex={-1}
                     className="card stack-16"
                     style={{
-                      borderColor: hasAnyIssue ? 'var(--warning)' : 'var(--border-subtle)',
+                      borderColor: hasAnyIssue ? '#F25454' : 'var(--border-subtle)',
                     }}
                   >
                     <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
                       <div>
                         <div className="muted-text" style={{ fontSize: '13px' }}>
-                          Row {idx + 1} · Spoken: “{line.originalMention}”
+                          {line.originalMention === 'Manual entry'
+                            ? 'Manual item'
+                            : `Spoken: “${line.originalMention}”`}
                         </div>
                         <div style={{ fontSize: '18px', fontWeight: 700, marginTop: '2px' }}>
                           {displayName}
@@ -1148,6 +1477,11 @@ export function OrderWorkbench({
                           {line.confidenceScore !== undefined && line.productId && (
                             <span className="badge" style={{ fontSize: '12px' }}>
                               Match {line.confidenceScore}%
+                            </span>
+                          )}
+                          {line.unitConversion?.convertedFromLabel && (
+                            <span className="badge" style={{ fontSize: '12px' }}>
+                              From {line.unitConversion.convertedFromLabel}
                             </span>
                           )}
                           {line.variantLabel && (
@@ -1179,17 +1513,45 @@ export function OrderWorkbench({
                     </div>
 
                     {/* Line Issues */}
-                    {(line.issues.length > 0 || (serverLine?.issues.length ?? 0) > 0) && (
+                    {mergedIssues.length > 0 && (
                       <div className="alert alert-warning" role="status">
-                        <WarningTriangle />
-                        <div className="stack-16" style={{ gap: '4px' }}>
+                        <ErrorCircleIcon />
+                        <div className="alert-body stack-16" style={{ gap: '8px' }}>
                           {hasAmbiguousIssue && <strong>Choose a variant</strong>}
-                          {line.issues.map((li, iIdx) => (
-                            <div key={`li-${iIdx}`}>{li.message}</div>
+                          {mergedIssues.map((issue) => (
+                            <div key={issue.code}>{issue.message}</div>
                           ))}
-                          {serverLine?.issues.map((si, sIdx) => (
-                            <div key={`si-${sIdx}`}>{si.message}</div>
-                          ))}
+                          {hasIncompatibleUnit && (
+                            <div className="row-wrap" style={{ gap: '8px' }}>
+                              {unitSuggestions.map((sug) => (
+                                <button
+                                  key={`sug-${sug.quantity}`}
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  style={{ minHeight: '36px', padding: '6px 12px' }}
+                                  onClick={() => applySellingUnitQuantity(idx, sug.quantity)}
+                                >
+                                  Use {sug.quantity}{' '}
+                                  {displaySellUnit}
+                                  {sug.quantity === 1 ? '' : 's'}
+                                  {sug.measureLabel ? ` (${sug.measureLabel})` : ''}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                style={{ minHeight: '36px', padding: '6px 12px' }}
+                                onClick={() =>
+                                  setRowSearchOpen((prev) => ({
+                                    ...prev,
+                                    [line.clientLineId]: true,
+                                  }))
+                                }
+                              >
+                                Switch item
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -1228,6 +1590,7 @@ export function OrderWorkbench({
                       <div style={{ width: '140px' }}>
                         <label htmlFor={`qty-${line.clientLineId}`} className="label-text">
                           Quantity for {displayName}
+                          <span className="required-star" aria-hidden="true">*</span>
                         </label>
                         <input
                           id={`qty-${line.clientLineId}`}
@@ -1235,6 +1598,8 @@ export function OrderWorkbench({
                           min={1}
                           max={MAX_LINE_QUANTITY}
                           step={1}
+                          required
+                          aria-required="true"
                           className="input tabular"
                           value={line.quantity ?? ''}
                           onChange={(e) => updateRowQuantity(idx, e.target.value)}
@@ -1273,7 +1638,7 @@ export function OrderWorkbench({
                         <button
                           type="button"
                           className="btn btn-danger"
-                          aria-label={`Remove Row ${idx + 1} (${displayName})`}
+                          aria-label={`Remove ${displayName}`}
                           onClick={() => removeRow(idx)}
                         >
                           Remove
@@ -1295,7 +1660,7 @@ export function OrderWorkbench({
                             htmlFor={`row-search-${line.clientLineId}`}
                             className="label-text"
                           >
-                            Search catalogue for Row {idx + 1}
+                            Search catalogue for {displayName}
                           </label>
                           <input
                             id={`row-search-${line.clientLineId}`}
@@ -1346,7 +1711,7 @@ export function OrderWorkbench({
                       >
                         <div>
                           <label htmlFor={`corr-${line.clientLineId}`} className="label-text">
-                            Correction for Row {idx + 1} ({displayName})
+                            Correction for {displayName}
                           </label>
                           <input
                             ref={correctionInputRef}
@@ -1360,7 +1725,16 @@ export function OrderWorkbench({
                         </div>
                         {correctionError && (
                           <div className="alert alert-danger" role="alert">
-                            <span>{correctionError}</span>
+                            <ErrorCircleIcon />
+                            <span className="alert-body">{correctionError}</span>
+                            <button
+                              type="button"
+                              className="alert-close"
+                              aria-label="Dismiss error"
+                              onClick={() => setCorrectionError(null)}
+                            >
+                              <CloseIcon />
+                            </button>
                           </div>
                         )}
                         <div className="row-wrap">
@@ -1387,6 +1761,7 @@ export function OrderWorkbench({
                 <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
                   <h3 className="section-title" style={{ margin: 0 }}>
                     Customer
+                    <span className="required-star" aria-hidden="true">*</span>
                   </h3>
                   <button
                     type="button"
@@ -1409,61 +1784,295 @@ export function OrderWorkbench({
                         </span>
                       )}
                     </div>
-                    <div className="muted-text">{selectedCustomer.locality}</div>
+                    <div className="muted-text">
+                      {selectedCustomer.locality}
+                      {selectedCustomer.defaultAddress
+                        ? ` · ${selectedCustomer.defaultAddress}`
+                        : ''}
+                    </div>
                     <div className="muted-text" style={{ fontSize: '13px', marginTop: '4px' }}>
                       Usual discount: {(selectedCustomer.discountBps / 100).toFixed(2)}%
                     </div>
                   </div>
-                ) : (
+                ) : !extractedCustomerName ? (
                   <div className="alert alert-warning" role="status">
-                    <WarningTriangle />
-                    <span>
+                    <ErrorCircleIcon />
+                    <span className="alert-body">
                       {basketIssues.find((i) => i.field === 'customer')?.message ??
-                        'Choose a customer below.'}
+                        'Please choose a customer below or add a new customer.'}
                     </span>
                   </div>
-                )}
+                ) : null}
 
                 {(!selectedCustomer || showCustomerSearch) && (
-                  <div className="stack-16" style={{ gap: '8px' }}>
-                    <div>
-                      <label htmlFor="inline-customer-search" className="label-text">
-                        Search customers
-                      </label>
-                      <input
-                        id="inline-customer-search"
-                        type="search"
-                        className="input"
-                        placeholder="Filter by shop name or locality"
-                        value={customerSearchQuery}
-                        onChange={(e) => void searchCustomersInline(e.target.value)}
-                      />
-                    </div>
-                    {customerCandidates.map((c) => (
-                      <label key={c.id} className="radio-option">
-                        <input
-                          type="radio"
-                          name="selected-customer"
-                          checked={selectedCustomerId === c.id}
-                          onChange={() => {
-                            setSelectedCustomerId(c.id);
-                            if (!deliveryAddress.trim() && c.defaultAddress) {
-                              setDeliveryAddress(c.defaultAddress);
-                            }
-                            setShowCustomerSearch(false);
-                          }}
-                        />
-                        <div>
-                          <div style={{ fontWeight: 600 }}>
-                            {c.name} — {c.locality}
-                          </div>
-                          <div className="muted-text" style={{ fontSize: '13px' }}>
-                            {c.defaultAddress ?? 'No default address'} · Usual discount:{' '}
-                            {(c.discountBps / 100).toFixed(2)}%
-                          </div>
+                  <div className="stack-16" style={{ gap: '12px' }}>
+                    {!selectedCustomer && extractedCustomerName && !addCustomerOpen && (
+                      <div
+                        className="alert alert-info"
+                        style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}
+                      >
+                        <InfoCircleIcon />
+                        <div className="alert-body">
+                          New customer <strong>“{extractedCustomerName}”</strong> — select from the list below or add them.
                         </div>
-                      </label>
-                    ))}
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => openAddCustomerForm(extractedCustomerName)}
+                        >
+                          Add New Customer
+                        </button>
+                      </div>
+                    )}
+
+                    {!addCustomerOpen && (
+                      <div className="stack-16" style={{ gap: '8px' }}>
+                        <div className="row-wrap" style={{ justifyContent: 'space-between', alignItems: 'flex-end' }}>
+                          <div style={{ flex: '1 1 200px' }}>
+                            <label htmlFor="inline-customer-search" className="label-text">
+                              Search customers
+                            </label>
+                            <input
+                              id="inline-customer-search"
+                              type="search"
+                              className="input"
+                              placeholder="Filter by shop name or locality"
+                              value={customerSearchQuery}
+                              onChange={(e) => void searchCustomersInline(e.target.value)}
+                            />
+                          </div>
+                          {(!extractedCustomerName || selectedCustomer) && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => openAddCustomerForm(extractedCustomerName ?? customerSearchQuery)}
+                            >
+                              Add New Customer
+                            </button>
+                          )}
+                        </div>
+                        {customerCandidates.map((c) => (
+                          <label key={c.id} className="radio-option">
+                            <input
+                              type="radio"
+                              name="selected-customer"
+                              checked={selectedCustomerId === c.id}
+                              onChange={() => selectExistingCustomer(c)}
+                            />
+                            <div>
+                              <div style={{ fontWeight: 600 }}>
+                                {c.name} — {c.locality}
+                              </div>
+                              <div className="muted-text" style={{ fontSize: '13px' }}>
+                                {c.defaultAddress ?? 'No default address'} · Usual discount:{' '}
+                                {(c.discountBps / 100).toFixed(2)}%
+                              </div>
+                            </div>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+
+                    {addCustomerOpen && (
+                      <div
+                        className="stack-16"
+                        style={{
+                          paddingTop: '12px',
+                          borderTop: '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                          <h4 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>
+                            Add new customer
+                          </h4>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            style={{ minHeight: '36px', padding: '6px 12px' }}
+                            disabled={newCustBusy}
+                            onClick={() => {
+                              setAddCustomerOpen(false);
+                              setNewCustError(null);
+                              setNewCustExactDuplicate(null);
+                              setNewCustPotentialDuplicates([]);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+
+                        <p className="muted-text" style={{ margin: 0, fontSize: '13px' }}>
+                          Dictate with Wispr Flow or type details below. Your current order items stay preserved.
+                        </p>
+
+                        <div>
+                          <label htmlFor="new-customer-name" className="label-text">
+                            Customer name
+                            <span className="required-star" aria-hidden="true">*</span>
+                          </label>
+                          <input
+                            ref={newCustomerNameRef}
+                            id="new-customer-name"
+                            type="text"
+                            required
+                            aria-required="true"
+                            className="input"
+                            maxLength={160}
+                            placeholder="e.g. Anand Kirana"
+                            value={newCustName}
+                            onChange={(e) => {
+                              setNewCustName(e.target.value);
+                              setNewCustExactDuplicate(null);
+                              setNewCustPotentialDuplicates([]);
+                              if (newCustError) setNewCustError(null);
+                            }}
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="new-customer-locality" className="label-text">
+                            Locality / market
+                            <span className="required-star" aria-hidden="true">*</span>
+                          </label>
+                          <input
+                            ref={newCustomerLocalityRef}
+                            id="new-customer-locality"
+                            type="text"
+                            required
+                            aria-required="true"
+                            className="input"
+                            maxLength={160}
+                            placeholder="Dictate or type locality (e.g. Station Road)"
+                            value={newCustLocality}
+                            onChange={(e) => {
+                              setNewCustLocality(e.target.value);
+                              setNewCustExactDuplicate(null);
+                              setNewCustPotentialDuplicates([]);
+                              if (newCustError) setNewCustError(null);
+                            }}
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="new-customer-address" className="label-text">
+                            Default delivery address (optional)
+                          </label>
+                          <input
+                            id="new-customer-address"
+                            type="text"
+                            className="input"
+                            maxLength={240}
+                            placeholder="Dictate or type shop address"
+                            value={newCustAddress}
+                            onChange={(e) => setNewCustAddress(e.target.value)}
+                          />
+                        </div>
+
+                        <div>
+                          <label htmlFor="new-customer-discount" className="label-text">
+                            Usual discount % (optional)
+                          </label>
+                          <input
+                            id="new-customer-discount"
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={0.25}
+                            className="input tabular"
+                            value={newCustDiscountPct}
+                            onChange={(e) => setNewCustDiscountPct(e.target.value)}
+                          />
+                        </div>
+
+                        {newCustError && (
+                          <div className="alert alert-danger" role="alert">
+                            <ErrorCircleIcon />
+                            <div className="alert-body stack-16" style={{ gap: '8px' }}>
+                              <span>{newCustError}</span>
+                              {newCustExactDuplicate && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    onClick={() => selectExistingCustomer(newCustExactDuplicate)}
+                                  >
+                                    Use {newCustExactDuplicate.name} ({newCustExactDuplicate.locality})
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              className="alert-close"
+                              aria-label="Dismiss error"
+                              onClick={() => {
+                                setNewCustError(null);
+                                setNewCustExactDuplicate(null);
+                              }}
+                            >
+                              <CloseIcon />
+                            </button>
+                          </div>
+                        )}
+
+                        {newCustPotentialDuplicates.length > 0 && (
+                          <div className="alert alert-warning" role="region" aria-label="Potential duplicate customers">
+                            <ErrorCircleIcon />
+                            <div className="alert-body stack-16" style={{ gap: '8px', width: '100%' }}>
+                              <strong>Similar customer already exists</strong>
+                              <span>
+                                Pick an existing customer below or confirm adding a new one:
+                              </span>
+                              <div className="stack-16" style={{ gap: '6px' }}>
+                                {newCustPotentialDuplicates.map((dup) => (
+                                  <div
+                                    key={dup.id}
+                                    className="row-wrap"
+                                    style={{ justifyContent: 'space-between', alignItems: 'center' }}
+                                  >
+                                    <div>
+                                      <strong>{dup.name}</strong> — {dup.locality}
+                                      {dup.defaultAddress ? ` (${dup.defaultAddress})` : ''}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary"
+                                      style={{ minHeight: '36px', padding: '6px 10px' }}
+                                      onClick={() => selectExistingCustomer(dup)}
+                                    >
+                                      Select existing
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                              <div className="row-wrap">
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  disabled={newCustBusy}
+                                  onClick={() => void handleSaveNewCustomer(true)}
+                                >
+                                  {newCustBusy ? 'Saving…' : 'Confirm & create new customer'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {!newCustExactDuplicate && newCustPotentialDuplicates.length === 0 && (
+                          <div className="row-wrap">
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={newCustBusy}
+                              onClick={() => void handleSaveNewCustomer(false)}
+                            >
+                              {newCustBusy ? 'Checking & saving…' : 'Save customer'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1503,9 +2112,9 @@ export function OrderWorkbench({
                   )}
                   {dateNeedsConfirmation && (
                     <div className="alert alert-warning" style={{ marginTop: '8px' }}>
-                      <WarningTriangle />
-                      <div className="stack-16" style={{ gap: '6px' }}>
-                        <span>Confirm proposed date before confirming order.</span>
+                      <ErrorCircleIcon />
+                      <div className="alert-body stack-16" style={{ gap: '6px' }}>
+                        <span>Please confirm the delivery date before placing the order.</span>
                         {deliveryDate && (
                           <button
                             type="button"
@@ -1564,10 +2173,15 @@ export function OrderWorkbench({
                 <div>
                   <label htmlFor="delivery-address-input" className="label-text">
                     Delivery address
+                    {(Boolean(deliveryDate) || Boolean(deliveryTimeText.trim())) && (
+                      <span className="required-star" aria-hidden="true">*</span>
+                    )}
                   </label>
                   <input
                     id="delivery-address-input"
                     type="text"
+                    required={Boolean(deliveryDate) || Boolean(deliveryTimeText.trim())}
+                    aria-required={Boolean(deliveryDate) || Boolean(deliveryTimeText.trim())}
                     className="input"
                     placeholder="Enter delivery destination"
                     value={deliveryAddress}
@@ -1635,7 +2249,16 @@ export function OrderWorkbench({
 
                 {previewError && (
                   <div className="alert alert-danger" role="alert">
-                    <span>{previewError}</span>
+                    <ErrorCircleIcon />
+                    <span className="alert-body">{previewError}</span>
+                    <button
+                      type="button"
+                      className="alert-close"
+                      aria-label="Dismiss error"
+                      onClick={() => setPreviewError(null)}
+                    >
+                      <CloseIcon />
+                    </button>
                   </div>
                 )}
 

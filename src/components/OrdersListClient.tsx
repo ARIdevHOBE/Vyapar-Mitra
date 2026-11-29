@@ -5,6 +5,7 @@ import { useRef, useState } from 'react';
 import { formatInrPaise } from '@/lib/money';
 import type { OrderSummaryRow } from '@/lib/orders/catalog';
 import { formatOrderTimestampKolkata } from '@/lib/orders/formatters';
+import { CloseIcon, ErrorCircleIcon } from './AlertIcons';
 
 interface OrdersListClientProps {
   initialItems: OrderSummaryRow[];
@@ -67,8 +68,16 @@ export function OrdersListClient({
 
       {error && (
         <div className="alert alert-danger" role="alert">
-          <span aria-hidden="true">!</span>
-          <span>{error}</span>
+          <ErrorCircleIcon />
+          <span className="alert-body">{error}</span>
+          <button
+            type="button"
+            className="alert-close"
+            aria-label="Dismiss error"
+            onClick={() => setError(null)}
+          >
+            <CloseIcon />
+          </button>
         </div>
       )}
 
