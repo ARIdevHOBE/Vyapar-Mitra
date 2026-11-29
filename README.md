@@ -8,55 +8,79 @@ An operator dictates a complete customer order into a native text field via the 
 
 ---
 
-## Judge Demo Check (Quick Start & Walkthrough)
+## Quick Start & Demo Guide for Judges
 
-Judges and reviewers can boot and verify the full platform locally in under 2 minutes **with zero `.env`, zero Gemini keys, and zero external Supabase credentials**.
+You can boot and test the complete **Vyapar Mitra (OrderFlow)** prototype locally in under 2 minutes with **no `.env` file, no Gemini API key, and no external database credentials**.
 
-### Option A: Zero-Config Docker (Recommended)
+### 1. Prerequisites
+- **Git**
+- **Docker** and **Docker Compose**
 
+### 2. Clone & Start with Docker Compose
 ```bash
 git clone https://github.com/ARIdevHOBE/Vyapar-Mitra.git
 cd Vyapar-Mitra
 docker compose up --build
 ```
 
-- Automatically provisions PostgreSQL 16 (`db`), runs `scripts/docker-init.mjs` (local `auth.users` stub, SQL migrations `0001`–`0003`, and seeded workspaces/customers/SKUs/stock), enforces row-level security (`DATABASE_RUNTIME_SET_ROLE=orderflow_runtime`), and serves Next.js at **`http://localhost:3000`** (health check: `GET /api/health`).
-- Opens directly in **Local Demo Mode** (`operator.a@orderflow.local` · `Bharat FMCG Wholesale (Demo)`) — no sign-in required.
-- Runs offline via the **Local Intelligent Engine** by default (or uses **Gemini** automatically if you provide a valid `GEMINI_API_KEY`).
+- **Application URL:** [http://localhost:3000](http://localhost:3000) (readiness probe: `GET /api/health`)
+- **Zero-Config Confirmation:** No `.env` file, API keys, or external Supabase/PostgreSQL credentials are required.
+- **Automatic Database Initialization & Demo Data:** On startup, `scripts/docker-init.mjs` waits for PostgreSQL 16 (`db`), creates the local auth stub (`db/local-dev-auth-setup.sql`), applies migrations `0001`–`0004` (enforcing row-level security via `orderflow_runtime`), and seeds **Bharat FMCG Wholesale (Demo)** (`operator.a@orderflow.local`) with 3 starter customers and **23 Kirana products**. The app opens directly in **Local Demo Mode** with no sign-in required.
 
-### Option B: Local Node + PostgreSQL / Supabase
+> **Important Note for Demo Testing:** Voice instructions should include products available in the existing 23-product catalogue, using supported product names, aliases, quantities and selling units. Please refer to the **Catalogue** section (`/catalogue`) before placing an order. Products outside the catalogue cannot be resolved automatically and may require manual correction. New customer names, however, are supported through the dynamic customer creation feature.
 
-```bash
-npm install
-cp .env.example .env            # Fill in DB / optional Supabase & Gemini credentials
-npm run db:migrate              # Pass -- --local-auth for plain local PostgreSQL
-npm run db:seed                 # Seeds demo accounts + synthetic workspaces A & B
-npm run build && npm run start  # Starts at http://localhost:3000
-```
+### 3. How to Create an Order with Wispr Flow
+1. Open [http://localhost:3000](http://localhost:3000) and click **Catalogue** (`/catalogue`) to review the 23 available products, selling units, prices, and live stock.
+2. Click **New order** (`/orders/new`) and click inside the **Order instruction** text box (`Dictate with Wispr Flow or type the full order`).
+3. Trigger your installed **Wispr Flow** shortcut, speak naturally in English, Hindi, or Hinglish, and release so Flow inserts your dictation into the editable field (you can also type or pick from **Example phrases**).
+4. Click **Review order** to inspect the extracted customer, items, quantities, units, delivery terms, and totals.
 
-> If Supabase Auth is configured, sign in at `http://localhost:3000/signin` with `operator.a@orderflow.local` / `OrderFlowDemoA!2026`. See [Setup & Local Run](#setup--local-run-with-optional-supabase--gemini) below for full configuration details.
+### 4. Tested Sample Voice Instructions
+- **English (variant ambiguity, usual discount & delivery):**
+  > `"Sharma Traders, two bottles of Coke 750 and three packs of neem sabun. Usual discount. Deliver tomorrow before ten AM."`
+- **English / Kirana Unit Conversion & Mismatch Resolution:**
+  > `"Sharma Traders, 3 kg toor dal, 400 g haldi, 2 litres mustard oil and 3 kg chawal"`
+- **Hindi (Devanagari):**
+  > `"शर्मा ट्रेडर्स, तीन पैक नीम साबुन और दो बोतल क्लासिक 750।"`
+- **Hinglish:**
+  > `"Gupta Stores East Market, pachaas packet neem sabun, kal subah bhej dena."`
+- **Unfamiliar Customer + Kirana Aliases:**
+  > `"Anand Kirana, 2 packs maggi and 3 packs haldi"`
 
-### 5-Minute Demo Check Steps
+### 5. What to Test During Evaluation
+- **Existing & Ambiguous Customers:**
+  - `Sharma Traders` auto-selects with `5.00%` usual discount and default address `14 Park Road`.
+  - `Gupta Stores` prompts you to choose between `East Market` and `West Market`.
+- **Unfamiliar Customer & Dynamic Customer Creation:**
+  - Enter `"Anand Kirana, 2 packs maggi and 3 packs haldi"` → the review screen surfaces **New customer “Anand Kirana”** with an **Add New Customer** button while preserving all item lines.
+  - Click **Add New Customer** (name is pre-filled; required fields are marked with a red `*`), dictate or type **Locality / market**, optional **Default delivery address**, and optional **Usual discount %**, then save.
+  - Exact (`name + locality`) duplicates are blocked and similar names ask for confirmation; once saved, the new customer and their delivery address are auto-selected and persisted to PostgreSQL (visible under **Customers** at `/customers` for future orders).
+- **23-Product Kirana Catalogue & Multilingual Matching:**
+  - Retains the 3 core items (`COLA750`, `ZERO750`, `SOAP100`) and adds 20 realistic Kirana products across **Rice, Atta, Dal, Sugar & Salt** (`RICE5KG`, `ATTA10K`, `TOOR1KG`, `SUGAR1K`, `SALT1KG`), **Cooking Oil & Spices** (`MOIL1L`, `SOIL1L`, `HALDI200`, `MIRCH200`), **Biscuits, Snacks & Noodles** (`PARLE250`, `NOOD280`, `CHIPS50`, `BHUJ200`), **Tea & Beverages** (`TEA250`, `COFF100`, `MANGO1L`), and **Personal Care & Household** (`PASTE150`, `HOIL200`, `DET1KG`, `DISH500`), each with English, Hindi, and Hinglish aliases.
+- **Intelligent Unit Conversion & Mismatch Resolution:**
+  - Exact weight/volume requests convert automatically (`3 kg toor dal` → `3 packs`, `400 g haldi` → `2 packs`, `2 litres mustard oil` → `2 bottles`, `10 kg basmati rice` → `2 bags`).
+  - Non-exact package sizes (e.g., `3 kg chawal` vs `Basmati Rice 5 kg` bags) show a clear mismatch explanation with 1-click resolution (`Use 1 bag (5 kg)`), manual quantity editing, **Switch item**, and **Voice correction** (`"10 kg"` → `2 bags` or `"2 bags"`).
+- **Variant Ambiguity & Inventory Validation:**
+  - `"Coke 750"` pauses for variant selection (`Classic Cola 750 ml` vs `Zero Cola 750 ml`).
+  - Ordering more than available stock (e.g., `15 bottles of Zero Cola 750 ml` against `12` in stock) blocks confirmation until adjusted.
+- **Order Confirmation & Stock Deduction:**
+  - Once all checks clear, click **Confirm order** → view the immutable sales order at `/orders/{id}`, test **Copy confirmation** and **Print order** (A4 portrait), and check `/catalogue` and `/orders` to verify atomic stock deduction and order persistence.
 
-1. **Open the Order Workbench:** Go to `http://localhost:3000` and click **New order** (`/orders/new`).
-2. **Dictate or Load the Golden Phrase:** Focus **Order instruction** and dictate with **Wispr Flow** (or expand **Example phrases (English, Hinglish, Hindi)** and click **Golden English basket**):
-   > *"Sharma Traders, two bottles of Coke 750 and three packs of neem sabun. Usual discount. Deliver tomorrow before ten AM."*
-   Click **Review order**.
-3. **Verify Extraction & Ambiguity Guard:**
-   - Top badge shows the active engine (`Local engine (...)` offline or `AI · Gemini (...)` with a key) and each matched row displays a `Match %` confidence badge.
-   - **Customer** resolves to `Sharma Traders (Park Road)` (`5%` usual discount).
-   - **Row 1 (`"Coke 750"`)** intentionally pauses with **Choose a variant** (`Classic Cola 750 ml` vs `Zero Cola 750 ml`) rather than guessing.
-   - **Row 2 (`"neem sabun"`)** resolves uniquely to `Neem Soap 100 g` (`SOAP100`, `3 packs`).
-   - *(Optional)* Test per-row **Voice correction** (e.g. `"classic 750"`) or try the **Hinglish correction** / **Hindi Devanagari** example phrases (`"शर्मा ट्रेडर्स, तीन पैक नीम साबुन और दो बोतल क्लासिक 750।"`).
-4. **Confirm & Inspect Atomic Stock Deduction:**
-   - Select **Classic Cola 750 ml** (`COLA750`), confirm the exact integer-paise total (**₹170.00** gross − **₹8.50** 5% discount = **₹161.50**), and click **Confirm order**.
-   - On `/orders/{id}`, click **Copy confirmation** (WhatsApp-ready customer message) and **Print order** (A4 portrait print preview).
-   - Visit **Catalogue** (`/catalogue`) to confirm live stock deducted atomically (`COLA750`: `30 → 28`, `SOAP100`: `50 → 47`) and **Orders** (`/orders`) to view the immutable order snapshot.
-5. **Verify Short-Stock Guard & Reset (Optional):**
-   - Try ordering `15 bottles of zero cola 750` (opening stock is `12`) to verify oversell blocking before confirmation.
-   - Reset demo data anytime with `npm run db:reset` (or `docker compose down -v` for Docker).
-6. **Run Automated Verification (Optional):**
-   - `npm run typecheck`, `npm run test:unit` (53 tests), `npm run test:db` (10 PostgreSQL/RLS tests), `npm run test:e2e` (4 Playwright tests), `npx tsx scripts/eval-local-engine.ts` (20-case multilingual benchmark).
+### 6. Extraction Modes (Local Default & Optional Gemini)
+- **Credential-Free Local Extraction (Default):** Without a `.env` file or `GEMINI_API_KEY`, OrderFlow runs completely offline using its deterministic **Local Intelligent Engine** (`Local engine` badge).
+- **Optional Gemini-Powered Extraction:** If you pass a valid `GEMINI_API_KEY` environment variable, OrderFlow uses **Gemini** (`AI · Gemini` badge) as primary extractor and automatically falls back to the Local Engine on timeouts, rate limits, auth/network errors, or invalid model responses.
+
+### 7. Stopping the Application
+- Stop containers while preserving database state:
+  ```bash
+  docker compose down
+  ```
+- Stop containers and reset the PostgreSQL volume back to clean demo fixtures:
+  ```bash
+  docker compose down -v
+  ```
+
+*(For local Node.js development without Docker, see [Setup & Local Run](#setup--local-run-with-optional-supabase--gemini) below.)*
 
 ---
 
@@ -125,8 +149,9 @@ C:\Vyapar_Mitra
 │   ├── local-dev-auth-setup.sql          # auth.users stub for non-Supabase local PostgreSQL
 │   └── migrations/
 │       ├── 0001_initial_schema.sql       # orderflow schema, constraints, indexes, RLS, role
-│       ├── 0002_seed_fixtures.sql        # Stage A synthetic workspaces, SKUs, aliases, stock
-│       └── 0003_runtime_row_locks.sql    # Membership-verified FOR SHARE helper
+│       ├── 0002_seed_fixtures.sql        # Synthetic workspaces, 23 Kirana SKUs, aliases, stock
+│       ├── 0003_runtime_row_locks.sql    # Membership-verified FOR SHARE helper
+│       └── 0004_customer_creation_rls.sql # Runtime customer INSERT policy & active uniqueness
 ├── scripts/
 │   ├── migrate.ts                        # Ordered SQL migration runner (db:migrate)
 │   ├── seed.ts                           # Supabase Auth demo users + fixture seed (db:seed)
@@ -138,7 +163,7 @@ C:\Vyapar_Mitra
 │   ├── app/
 │   │   ├── api/
 │   │   │   ├── confirm/route.ts          # POST /api/confirm
-│   │   │   ├── customers/route.ts        # GET  /api/customers
+│   │   │   ├── customers/route.ts        # GET  /api/customers & POST /api/customers
 │   │   │   ├── extract/route.ts          # POST /api/extract
 │   │   │   ├── health/route.ts           # GET  /api/health
 │   │   │   ├── orders/route.ts           # GET  /api/orders
@@ -284,10 +309,7 @@ Open `http://localhost:3000`. Readiness probe is at `GET /api/health`.
   - `Sharma Traders` (`Park Road`, default address `14 Park Road`, usual discount `500 bps` / `5.00%`)
   - `Gupta Stores` (`East Market`, `Shop 12, East Market`, `0 bps`)
   - `Gupta Stores` (`West Market`, `Plot 7, West Market`, `250 bps` / `2.50%`)
-- **Products & Opening Stock:**
-  - `COLA750` — Classic Cola 750 ml (`bottle`, `₹40.00`, opening `30`)
-  - `ZERO750` — Zero Cola 750 ml (`bottle`, `₹45.00`, opening `12`)
-  - `SOAP100` — Neem Soap 100 g (`pack`, `₹30.00`, opening `50`)
+- **Products & Opening Stock:** 23 Workspace A Kirana SKUs (`COLA750`, `ZERO750`, `SOAP100`, `RICE5KG`, `ATTA10K`, `TOOR1KG`, `SUGAR1K`, `SALT1KG`, `MOIL1L`, `SOIL1L`, `HALDI200`, `MIRCH200`, `PARLE250`, `NOOD280`, `CHIPS50`, `BHUJ200`, `TEA250`, `COFF100`, `MANGO1L`, `PASTE150`, `HOIL200`, `DET1KG`, `DISH500`) — see `/catalogue` or [0002_seed_fixtures.sql](db/migrations/0002_seed_fixtures.sql) for all prices, variants, and opening stock.
 - **Curated Aliases:**
   - `"coke 750"` → maps to both `COLA750` and `ZERO750` (demonstrates ambiguity review)
   - `"classic 750"` → maps uniquely to `COLA750`
@@ -313,7 +335,8 @@ npm run db:reset
 | `GET /api/orders` | Cursor-paginated confirmed orders (`25` per page, newest first) |
 | `GET /api/orders/{id}` | Immutable saved order snapshot |
 | `GET /api/products` | Searchable workspace catalogue (`?q=...&cursor=...`) |
-| `GET /api/customers` | Searchable workspace customers (`?q=...&cursor=...`) |
+| `GET /api/customers` | Searchable workspace customers (`?q=...&cursor=...`) and duplicate check (`?checkName=...&locality=...`) |
+| `POST /api/customers` | Creates a workspace-scoped customer after duplicate validation and invalidates the catalog cache |
 
 ### Pages
 - `/signin` — Pre-provisioned operator sign-in
@@ -331,9 +354,9 @@ npm run db:reset
 | Suite | Command | Coverage |
 |---|---|---|
 | TypeScript | `npm run typecheck` | `tsc --noEmit` across app, scripts, and tests |
-| Unit & Extraction Contract | `npm run test:unit` | 10 files, 53 tests: paise rounding, `Asia/Kolkata` dates/`kal`/AM-PM, NFKC/Devanagari/Hinglish normalization, local entity similarity/resolvers/extractor, Gemini -> Local fallback orchestration, workspace catalog caching, HMAC tokens, deterministic confirmation copy, same-origin checks |
-| Real PostgreSQL Integration | `npm run test:db` | 10 tests against live PostgreSQL + RLS: concurrent last-stock oversell barrier, simultaneous same-draft `201`/`200` replay, changed-content `409`, stale price `409`, mid-tx rollback, expired fresh `410` vs committed replay `200`, shared-pool RLS isolation, `opening_qty + sum(delta) = on_hand`, and end-to-end **Local Engine -> Preview -> Confirm** |
-| Browser E2E (Playwright) | `npm run test:e2e` | 4 tests (set `E2E_OPERATOR_EMAIL` & `E2E_OPERATOR_PASSWORD` for authenticated flow): auth redirect, invalid login, 320px reflow, timeout recovery, out-of-order extraction race, `Local engine` & `Match %` UI badges, `Coke 750` variant pick, `₹161.50` confirm, reload, clipboard-denial fallback |
+| Unit & Extraction Contract | `npm run test:unit` | 11 files, 58 tests: paise rounding, `Asia/Kolkata` dates/`kal`/AM-PM, NFKC/Devanagari/Hinglish normalization, unit conversion, local entity similarity/resolvers/extractor, Gemini -> Local fallback orchestration, Kirana & customer creation, HMAC tokens, deterministic confirmation copy, same-origin checks |
+| Real PostgreSQL Integration | `npm run test:db` | 11 tests against live PostgreSQL + RLS: concurrent last-stock oversell barrier, simultaneous same-draft `201`/`200` replay, changed-content `409`, stale price `409`, mid-tx rollback, expired fresh `410` vs committed replay `200`, shared-pool RLS isolation, `opening_qty + sum(delta) = on_hand`, **Local Engine -> Preview -> Confirm**, and dynamic customer persistence + duplicate prevention |
+| Browser E2E (Playwright) | `npm run test:e2e` | 6 tests (set `E2E_OPERATOR_EMAIL` & `E2E_OPERATOR_PASSWORD` for authenticated flow): auth redirect, invalid login, 320px reflow, timeout recovery, out-of-order extraction race, `Local engine` & `Match %` UI badges, `Coke 750` variant pick, `₹161.50` confirm, reload, clipboard-denial fallback, dynamic customer creation, and unit conversion + mismatch resolution |
 | Local Engine Benchmark | `npx tsx scripts/eval-local-engine.ts` | 20-case multilingual offline benchmark reporting accuracy, false auto-select rates, clarification trigger rate, and latency (see [EVALS.md](EVALS.md)) |
 | Live Gemini Smoke Check | `npx tsx scripts/check-gemini.ts`<br>`npx tsx scripts/smoke-extract.ts` | Model availability + live English, Hindi (Devanagari), and Hinglish extraction timing when `GEMINI_API_KEY` is configured |
 

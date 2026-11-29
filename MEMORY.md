@@ -1,6 +1,6 @@
 # VyaparVaani (OrderFlow) — Persistent Project Memory
 
-Last updated: 2026-11-29T07:12+05:30
+Last updated: 2026-11-29T07:20+05:30
 
 ## 1. Project Overview
 - **Product Name:** VyaparVaani / OrderFlow ("Speak an Order. Run a Business.")
@@ -102,10 +102,13 @@ Last updated: 2026-11-29T07:12+05:30
     - `npx playwright test --workers=1` in **Local Engine mode** (`kirana-and-customer.spec.ts` + `local-provider-ui.spec.ts` + `orderflow.spec.ts`): **PASS** (6/6 tests, 45.0 s).
     - `npx playwright test tests/e2e/kirana-and-customer.spec.ts tests/e2e/orderflow.spec.ts --workers=1` in **Live Gemini mode** (`gemini-3.5-flash-lite`): **PASS** (5/5 tests, 50.3 s).
     - `docker compose config --quiet`: **PASS**; tracked file size well below 10 MB.
+  - **5. Final Documentation & Submission Readiness:**
+    - Added **Quick Start & Demo Guide for Judges** to `README.md` (zero-config Docker startup at `http://localhost:3000`, automatic `0001`–`0004` DB init & 23-SKU Kirana seeding, Wispr Flow steps, tested English/Hindi/Hinglish instructions, customer creation, unit conversion, inventory validation, extraction modes, and stop/reset commands) and updated `PHASES.md` and `MEMORY.md` to final status.
 
 ## 6. Issues / Blockers / Pending Work
 - Note: `GEMINI_MODEL` is set to `gemini-3.5-flash-lite` in `.env` because `gemini-3.5-flash` repeatedly exceeded the 12s timeout during live testing; this is reversible via `.env` once `gemini-3.5-flash` latency recovers.
+- Live `docker compose up --build` container execution remains blocked on this Windows host because Docker Desktop's Linux engine pipe is not running here (`docker compose config --quiet` validates cleanly).
 - Live Wispr Flow voice dictation requires manual microphone/OS interaction by the operator on Windows (`C:\Users\Aritra\AppData\Local\WisprFlow\Wispr Flow.exe` is installed and currently not running).
 
 ## 7. Immediate Next Task
-- Stage A MVP + Kirana catalogue, dynamic customer creation, alert redesign, and unit conversion fixes committed and pushed to `origin/main`; ready for live Wispr Flow rehearsal (`OF-01`) and Docker Compose runtime check on a Docker-enabled host.
+- Hackathon MVP submission complete on `main` (`https://github.com/ARIdevHOBE/Vyapar-Mitra`).
