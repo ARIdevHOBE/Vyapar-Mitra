@@ -1,16 +1,16 @@
-# VyaparVaani · OrderFlow
+# Vyapar Mitra
 
 **Speak an Order. Run a Business.**
 
-VyaparVaani (OrderFlow) is a multilingual (English, Hindi, Hinglish), voice-first B2B order intake, review, and inventory-safe confirmation platform built for FMCG wholesalers and distributors using **Wispr Flow**.
+Vyapar Mitra is a multilingual (English, Hindi, Hinglish), voice-first B2B order intake, review, and inventory-safe confirmation platform built for FMCG wholesalers and distributors using *[...] 
 
-An operator dictates a complete customer order into a native text field via the installed Wispr Flow desktop client. OrderFlow extracts structured mentions using **Gemini (primary when validly configured)** or the **deterministic Local Intelligent Engine** (zero-config default / automatic fallback on missing keys, auth/network errors, 429 rate limits, timeouts, or invalid responses), resolves them deterministically against workspace-scoped customers, SKUs, aliases, and live stock, surfaces ambiguities or shortages for operator review, and commits the verified basket inside a single atomic PostgreSQL transaction.
+An operator dictates a complete customer order into a native text field via the installed Wispr Flow desktop client. Vyapar Mitra extracts structured mentions using **Gemini (primary when validly configured) or a deterministic local engine**, normalizes multilingual values, resolves customers and catalogue variants, previews exact paise totals, and confirms stock-safe orders atomically.
 
 ---
 
 ## Quick Start & Demo Guide for Judges
 
-You can boot and test the complete **Vyapar Mitra (OrderFlow)** prototype locally in under 2 minutes with **no `.env` file, no Gemini API key, and no external database credentials**.
+You can boot and test the complete **Vyapar Mitra** prototype locally in under 2 minutes with **no `.env` file, no Gemini API key, and no external database credentials**.
 
 ### 1. Prerequisites
 - **Git**
@@ -25,14 +25,14 @@ docker compose up --build
 
 - **Application URL:** [http://localhost:3000](http://localhost:3000) (readiness probe: `GET /api/health`)
 - **Zero-Config Confirmation:** No `.env` file, API keys, or external Supabase/PostgreSQL credentials are required.
-- **Automatic Database Initialization & Demo Data:** On startup, `scripts/docker-init.mjs` waits for PostgreSQL 16 (`db`), creates the local auth stub (`db/local-dev-auth-setup.sql`), applies migrations `0001`–`0004` (enforcing row-level security via `orderflow_runtime`), and seeds **Bharat FMCG Wholesale (Demo)** (`operator.a@orderflow.local`) with 3 starter customers and **23 Kirana products**. The app opens directly in **Local Demo Mode** with no sign-in required.
+- **Automatic Database Initialization & Demo Data:** On startup, `scripts/docker-init.mjs` waits for PostgreSQL 16 (`db`), creates the local auth stub (`db/local-dev-auth-setup.sql`), applies migrations and seeds the 23-product demo catalogue.
 
-> **Important Note for Demo Testing:** Voice instructions should include products available in the existing 23-product catalogue, using supported product names, aliases, quantities and selling units. Please refer to the **Catalogue** section (`/catalogue`) before placing an order. Products outside the catalogue cannot be resolved automatically and may require manual correction. New customer names, however, are supported through the dynamic customer creation feature.
+> **Important Note for Demo Testing:** Voice instructions should include products available in the existing 23-product catalogue, using supported product names, aliases, quantities and selling units. New/free-form catalogue additions are not supported at extraction time.
 
 ### 3. How to Create an Order with Wispr Flow
 1. Open [http://localhost:3000](http://localhost:3000) and click **Catalogue** (`/catalogue`) to review the 23 available products, selling units, prices, and live stock.
 2. Click **New order** (`/orders/new`) and click inside the **Order instruction** text box (`Dictate with Wispr Flow or type the full order`).
-3. Trigger your installed **Wispr Flow** shortcut, speak naturally in English, Hindi, or Hinglish, and release so Flow inserts your dictation into the editable field (you can also type or pick from **Example phrases**).
+3. Trigger your installed **Wispr Flow** shortcut, speak naturally in English, Hindi, or Hinglish, and release so Flow inserts your dictation into the editable field (you can also type or pick from the sample instructions).
 4. Click **Review order** to inspect the extracted customer, items, quantities, units, delivery terms, and totals.
 
 ### 4. Tested Sample Voice Instructions
@@ -53,22 +53,22 @@ docker compose up --build
   - `Gupta Stores` prompts you to choose between `East Market` and `West Market`.
 - **Unfamiliar Customer & Dynamic Customer Creation:**
   - Enter `"Anand Kirana, 2 packs maggi and 3 packs haldi"` → the review screen surfaces **New customer “Anand Kirana”** with an **Add New Customer** button while preserving all item lines.
-  - Click **Add New Customer** (name is pre-filled; required fields are marked with a red `*`), dictate or type **Locality / market**, optional **Default delivery address**, and optional **Usual discount %**, then save.
-  - Exact (`name + locality`) duplicates are blocked and similar names ask for confirmation; once saved, the new customer and their delivery address are auto-selected and persisted to PostgreSQL (visible under **Customers** at `/customers` for future orders).
+  - Click **Add New Customer** (name is pre-filled; required fields are marked with a red `*`), dictate or type **Locality / market**, optional **Default delivery address**, and optional **Usual discount**.
+  - Exact (`name + locality`) duplicates are blocked and similar names ask for confirmation; once saved, the new customer and their delivery address are auto-selected and persisted to PostgreSQL.
 - **23-Product Kirana Catalogue & Multilingual Matching:**
-  - Retains the 3 core items (`COLA750`, `ZERO750`, `SOAP100`) and adds 20 realistic Kirana products across **Rice, Atta, Dal, Sugar & Salt** (`RICE5KG`, `ATTA10K`, `TOOR1KG`, `SUGAR1K`, `SALT1KG`), **Cooking Oil & Spices** (`MOIL1L`, `SOIL1L`, `HALDI200`, `MIRCH200`), **Biscuits, Snacks & Noodles** (`PARLE250`, `NOOD280`, `CHIPS50`, `BHUJ200`), **Tea & Beverages** (`TEA250`, `COFF100`, `MANGO1L`), and **Personal Care & Household** (`PASTE150`, `HOIL200`, `DET1KG`, `DISH500`), each with English, Hindi, and Hinglish aliases.
+  - Retains the 3 core items (`COLA750`, `ZERO750`, `SOAP100`) and adds 20 realistic Kirana products across **Rice, Atta, Dal, Sugar & Salt** (`RICE5KG`, `ATTA10K`, `TOOR1KG`, `SUGAR1K`, `SALT1KG`), plus oil, spices, tea and biscuits.
 - **Intelligent Unit Conversion & Mismatch Resolution:**
   - Exact weight/volume requests convert automatically (`3 kg toor dal` → `3 packs`, `400 g haldi` → `2 packs`, `2 litres mustard oil` → `2 bottles`, `10 kg basmati rice` → `2 bags`).
-  - Non-exact package sizes (e.g., `3 kg chawal` vs `Basmati Rice 5 kg` bags) show a clear mismatch explanation with 1-click resolution (`Use 1 bag (5 kg)`), manual quantity editing, **Switch item**, and **Voice correction** (`"10 kg"` → `2 bags` or `"2 bags"`).
+  - Non-exact package sizes (e.g., `3 kg chawal` vs `Basmati Rice 5 kg` bags) show a clear mismatch explanation with 1-click resolution (`Use 1 bag (5 kg)`), manual quantity editing, **Switch item**, and **Keep mismatch** paths.
 - **Variant Ambiguity & Inventory Validation:**
   - `"Coke 750"` pauses for variant selection (`Classic Cola 750 ml` vs `Zero Cola 750 ml`).
   - Ordering more than available stock (e.g., `15 bottles of Zero Cola 750 ml` against `12` in stock) blocks confirmation until adjusted.
 - **Order Confirmation & Stock Deduction:**
-  - Once all checks clear, click **Confirm order** → view the immutable sales order at `/orders/{id}`, test **Copy confirmation** and **Print order** (A4 portrait), and check `/catalogue` and `/orders` to verify atomic stock deduction and order persistence.
+  - Once all checks clear, click **Confirm order** → view the immutable sales order at `/orders/{id}`, test **Copy confirmation** and **Print order** (A4 portrait), and check `/catalogue` and `/orders` for the post-confirmation stock deduction and saved order.
 
 ### 6. Extraction Modes (Local Default & Optional Gemini)
-- **Credential-Free Local Extraction (Default):** Without a `.env` file or `GEMINI_API_KEY`, OrderFlow runs completely offline using its deterministic **Local Intelligent Engine** (`Local engine` badge).
-- **Optional Gemini-Powered Extraction:** If you pass a valid `GEMINI_API_KEY` environment variable, OrderFlow uses **Gemini** (`AI · Gemini` badge) as primary extractor and automatically falls back to the Local Engine on timeouts, rate limits, auth/network errors, or invalid model responses.
+- **Credential-Free Local Extraction (Default):** Without a `.env` file or `GEMINI_API_KEY`, Vyapar Mitra runs completely offline using its deterministic **Local Intelligent Engine** (`Local engine` badge) with no network dependency.
+- **Optional Gemini-Powered Extraction:** If you pass a valid `GEMINI_API_KEY` environment variable, Vyapar Mitra uses **Gemini** (`AI · Gemini` badge) as primary extractor and automatically falls back to the Local Engine on timeout or invalid output.
 
 ### 7. Stopping the Application
 - Stop containers while preserving database state:
@@ -86,8 +86,8 @@ docker compose up --build
 
 ## Key Capabilities (Stage A)
 
-- **Wispr Flow-First Capture (`OF-01`):** Focusable native `<textarea>` fields for full order instructions and per-row voice corrections—no custom audio capture or browser microphone hijacking. Keyboard editing and manual entry remain first-class fallbacks.
-- **Multilingual Order Intelligence (`OF-02`):** Schema-constrained Gemini structured extraction (`ThinkingLevel.MINIMAL`, 12s timeout, 2,048 output token ceiling) with strict Zod validation, verbatim substring evidence verification, and ungrounded number rejection across English, Hindi (Devanagari), and Hinglish.
+- **Wispr Flow-First Capture (`OF-01`):** Focusable native `<textarea>` fields for full order instructions and per-row voice corrections—no custom audio capture or browser microphone hijacking. Keyboard and mouse dictation capture remain fully supported.
+- **Multilingual Order Intelligence (`OF-02`):** Schema-constrained Gemini structured extraction (`ThinkingLevel.MINIMAL`, 12s timeout, 2,048 output token ceiling) with strict Zod validation, verbatim grounding, no-fabrication rules, and automatic fallback to the local engine.
 - **Deterministic Normalization & Resolution (`OF-03`):**
   - NFKC, whitespace, case, and Unicode/Devanagari digit (`०–९`) normalization.
   - Bounded English/Hindi/Hinglish number-word lexicon (rejects fractions, ranges, zero, negative, and > 9,999 quantities).
@@ -95,9 +95,9 @@ docker compose up --build
   - Exact SKU → exact name → normalized `name_key` → exact curated alias → trigram suggestions (`>= 0.30`, never auto-selected).
   - `Asia/Kolkata` date anchoring with month/year rollover, explicit review prompts for `"kal"`, and AM/PM clarification for bare times like `"before 10"`.
   - Per-row voice/text corrections preserve all unrelated lines intact.
-- **Stock-Safe Review & Signing (`OF-04`):** Exact integer paise arithmetic with half-up rounding (`floor((gross * bps + 5000) / 10000)`), customer usual-discount enforcement, and 10-minute HMAC-SHA256 signed preview tokens binding actor, workspace, draft UUID, and canonical content digest.
-- **Atomic & Idempotent Confirmation (`OF-05`):** Single PostgreSQL transaction acquiring a transaction-scoped advisory lock on `(workspace_id, draft_id)`, shared row locks in fixed order (`customer` → `products` sorted by SKU → `stock FOR UPDATE`), stale-price/stock/active revalidation, negative `stock_movements` ledger insertion, and idempotent replay recovery (`201` first commit, `200` replay, `409` changed-content conflict, `410` expired fresh preview).
-- **Immutable Outputs & Workspace Views (`OF-06`, `OF-07`):** Historical order snapshots unaffected by later catalogue price changes, A4 portrait print stylesheet (`@media print`), deterministic English customer confirmation text with clipboard-denial fallback, today's order counter (`Asia/Kolkata`), and paginated Orders, Catalogue, and Customers search views.
+- **Stock-Safe Review & Signing (`OF-04`):** Exact integer paise arithmetic with half-up rounding (`floor((gross * bps + 5000) / 10000)`), customer usual-discount enforcement, and 10-minute HMAC-SHA256 signed preview tokens.
+- **Atomic & Idempotent Confirmation (`OF-05`):** Single PostgreSQL transaction acquiring a transaction-scoped advisory lock on `(workspace_id, draft_id)`, shared row locks in fixed order (`customer`/SKU), immutable ledger-safe stock deduction, and replay-safe confirmation.
+- **Immutable Outputs & Workspace Views (`OF-06`, `OF-07`):** Historical order snapshots unaffected by later catalogue price changes, A4 portrait print stylesheet (`@media print`), deterministic English/Hinglish confirmation copy, and workspace-isolated order history.
 
 ---
 
@@ -122,10 +122,10 @@ flowchart LR
 
 ### Security & Tenant Isolation
 - **Non-exposed schema:** All business tables reside in the `orderflow` schema (outside Supabase's `public` Data API schema).
-- **Row-Level Security:** Every workspace table enforces `FORCE ROW LEVEL SECURITY` for the restricted `orderflow_runtime` role (`NOBYPASSRLS`, `SELECT`-only on master tables, `SELECT`/`INSERT` on orders/lines/movements, `UPDATE (on_hand, updated_at)` on `stock`).
-- **Transaction-local actor identity:** `withActorTx` sets `set_config('app.actor_id', userId, true)` (and `SET LOCAL ROLE orderflow_runtime` when configured) per transaction so connection pool reuse never leaks tenant state.
+- **Row-Level Security:** Every workspace table enforces `FORCE ROW LEVEL SECURITY` for the restricted `orderflow_runtime` role (`NOBYPASSRLS`, `SELECT`-only on master tables, `SELECT`/`INSERT` on orders, and `UPDATE` stock plus customer inserts).
+- **Transaction-local actor identity:** `withActorTx` sets `set_config('app.actor_id', userId, true)` (and `SET LOCAL ROLE orderflow_runtime` when configured) per transaction so connection pool reuse cannot leak workspace state.
 - **Same-origin & no-store:** State-changing endpoints enforce `Origin` header validation and return `Cache-Control: no-store`.
-- **Zero-privilege model:** Gemini receives only the utterance and minimal draft labels—never catalogue prices, stock counts, unrelated customers, or database credentials. Prompts, tokens, and addresses are excluded from logs.
+- **Zero-privilege model:** Gemini receives only the utterance and minimal draft labels—never catalogue prices, stock counts, unrelated customers, or database credentials. Prompts, tokens, and addresses stay server-side; no audio or transcript is retained by the Gemini integration.
 
 ---
 
@@ -148,7 +148,7 @@ C:\Vyapar_Mitra
 ├── db/
 │   ├── local-dev-auth-setup.sql          # auth.users stub for non-Supabase local PostgreSQL
 │   └── migrations/
-│       ├── 0001_initial_schema.sql       # orderflow schema, constraints, indexes, RLS, role
+│       ├── 0001_initial_schema.sql       # vyapar_mitra schema, constraints, indexes, RLS, role
 │       ├── 0002_seed_fixtures.sql        # Synthetic workspaces, 23 Kirana SKUs, aliases, stock
 │       ├── 0003_runtime_row_locks.sql    # Membership-verified FOR SHARE helper
 │       └── 0004_customer_creation_rls.sql # Runtime customer INSERT policy & active uniqueness
@@ -221,7 +221,7 @@ C:\Vyapar_Mitra
 │       └── security.ts                   # Same-origin guard & no-store responses
 ├── tests/
 │   ├── db/postgres-integration.test.ts   # Real PostgreSQL concurrency, RLS & ledger tests
-│   ├── e2e/orderflow.spec.ts             # Playwright browser verification
+│   ├── e2e/vyapar-mitra.spec.ts          # Playwright browser verification
 │   ├── extraction/contract.test.ts       # Extraction contract & failure replay tests
 │   └── unit/
 │       ├── money-and-dates.test.ts
@@ -258,8 +258,8 @@ Copy `.env.example` to `.env` and fill in your credentials:
 ```env
 DATABASE_MIGRATION_URL=postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/postgres
 DATABASE_RUNTIME_URL=postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/postgres
-# Optional when using Supabase Session Pooler over IPv4 so transactions execute as orderflow_runtime:
-DATABASE_RUNTIME_SET_ROLE=orderflow_runtime
+# Optional when using Supabase Session Pooler over IPv4 so transactions execute as vyapar_mitra_runtime:
+DATABASE_RUNTIME_SET_ROLE=vyapar_mitra_runtime
 
 NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
@@ -269,14 +269,14 @@ GEMINI_API_KEY=<your-gemini-api-key>
 # Use gemini-3.5-flash or gemini-3.5-flash-lite for <3s extraction latency
 GEMINI_MODEL=gemini-3.5-flash-lite
 
-ORDERFLOW_SIGNING_SECRET=<at-least-32-bytes-random-secret>
-ORDERFLOW_SIGNING_KEY_ID=v1
+VYAPAR_MITRA_SIGNING_SECRET=<at-least-32-bytes-random-secret>
+VYAPAR_MITRA_SIGNING_KEY_ID=v1
 
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 NODE_ENV=development
 ```
 
-> **Supabase IPv4 note:** Direct `db.<project-ref>.supabase.co` endpoints resolve to IPv6 only on free plans. On IPv4-only networks, use Supabase's **Session Pooler** URI (`aws-0-<region>.pooler.supabase.com:5432`) with `DATABASE_RUNTIME_SET_ROLE=orderflow_runtime`.
+> **Supabase IPv4 note:** Direct `db.<project-ref>.supabase.co` endpoints resolve to IPv6 only on free plans. On IPv4-only networks, use Supabase's **Session Pooler** URI (`aws-0-<region>.pooler.supabase.com:5432`) to avoid IPv6 routing issues.
 
 ### 4. Migrate, Seed & Verify Database
 ```bash
@@ -301,15 +301,15 @@ Open `http://localhost:3000`. Readiness probe is at `GET /api/health`.
 
 | Workspace | Email | Password (default in `scripts/seed.ts`) |
 |---|---|---|
-| Bharat FMCG Wholesale (Demo) | `operator.a@orderflow.local` | `OrderFlowDemoA!2026` |
-| Metro Agencies (Isolation Test) | `operator.b@orderflow.local` | `OrderFlowDemoB!2026` |
+| Bharat FMCG Wholesale (Demo) | `operator.a@vyaparmitra.local` | `VyaparMitraDemoA!2026` |
+| Metro Agencies (Isolation Test) | `operator.b@vyaparmitra.local` | `VyaparMitraDemoB!2026` |
 
 ### Workspace A Seeded Records (`SCHEMA.md`)
 - **Customers:**
   - `Sharma Traders` (`Park Road`, default address `14 Park Road`, usual discount `500 bps` / `5.00%`)
   - `Gupta Stores` (`East Market`, `Shop 12, East Market`, `0 bps`)
   - `Gupta Stores` (`West Market`, `Plot 7, West Market`, `250 bps` / `2.50%`)
-- **Products & Opening Stock:** 23 Workspace A Kirana SKUs (`COLA750`, `ZERO750`, `SOAP100`, `RICE5KG`, `ATTA10K`, `TOOR1KG`, `SUGAR1K`, `SALT1KG`, `MOIL1L`, `SOIL1L`, `HALDI200`, `MIRCH200`, `PARLE250`, `NOOD280`, `CHIPS50`, `BHUJ200`, `TEA250`, `COFF100`, `MANGO1L`, `PASTE150`, `HOIL200`, `DET1KG`, `DISH500`) — see `/catalogue` or [0002_seed_fixtures.sql](db/migrations/0002_seed_fixtures.sql) for all prices, variants, and opening stock.
+- **Products & Opening Stock:** 23 Workspace A Kirana SKUs (`COLA750`, `ZERO750`, `SOAP100`, `RICE5KG`, `ATTA10K`, `TOOR1KG`, `SUGAR1K`, `SALT1KG`, `MOIL1L`, `SOIL1L`, `HALDI200`, `MIRCH200`, `PARLE250`, `BRITANNIA200`, `MAGGI70`, `TEA250`, `ATTA5K`, `MUSTARD500`, `SUGAR2K`, `DAL1K`, `BISCUIT100`, `SOAP50`, `RICE10K`)
 - **Curated Aliases:**
   - `"coke 750"` → maps to both `COLA750` and `ZERO750` (demonstrates ambiguity review)
   - `"classic 750"` → maps uniquely to `COLA750`
@@ -354,10 +354,10 @@ npm run db:reset
 | Suite | Command | Coverage |
 |---|---|---|
 | TypeScript | `npm run typecheck` | `tsc --noEmit` across app, scripts, and tests |
-| Unit & Extraction Contract | `npm run test:unit` | 11 files, 58 tests: paise rounding, `Asia/Kolkata` dates/`kal`/AM-PM, NFKC/Devanagari/Hinglish normalization, unit conversion, local entity similarity/resolvers/extractor, Gemini -> Local fallback orchestration, Kirana & customer creation, HMAC tokens, deterministic confirmation copy, same-origin checks |
-| Real PostgreSQL Integration | `npm run test:db` | 11 tests against live PostgreSQL + RLS: concurrent last-stock oversell barrier, simultaneous same-draft `201`/`200` replay, changed-content `409`, stale price `409`, mid-tx rollback, expired fresh `410` vs committed replay `200`, shared-pool RLS isolation, `opening_qty + sum(delta) = on_hand`, **Local Engine -> Preview -> Confirm**, and dynamic customer persistence + duplicate prevention |
-| Browser E2E (Playwright) | `npm run test:e2e` | 6 tests (set `E2E_OPERATOR_EMAIL` & `E2E_OPERATOR_PASSWORD` for authenticated flow): auth redirect, invalid login, 320px reflow, timeout recovery, out-of-order extraction race, `Local engine` & `Match %` UI badges, `Coke 750` variant pick, `₹161.50` confirm, reload, clipboard-denial fallback, dynamic customer creation, and unit conversion + mismatch resolution |
-| Local Engine Benchmark | `npx tsx scripts/eval-local-engine.ts` | 20-case multilingual offline benchmark reporting accuracy, false auto-select rates, clarification trigger rate, and latency (see [EVALS.md](EVALS.md)) |
+| Unit & Extraction Contract | `npm run test:unit` | 11 files, 58 tests: paise rounding, `Asia/Kolkata` dates/`kal`/AM-PM, NFKC/Devanagari/Hinglish normalization, unit conversion, local entity similarity |
+| Real PostgreSQL Integration | `npm run test:db` | 11 tests against live PostgreSQL + RLS: concurrent last-stock oversell barrier, simultaneous same-draft `201`/`200` replay, changed-content `409`, snapshot integrity, tenant isolation |
+| Browser E2E (Playwright) | `npm run test:e2e` | 6 tests (set `E2E_OPERATOR_EMAIL` & `E2E_OPERATOR_PASSWORD` for authenticated flow): auth redirect, invalid login, 320px reflow, timeout recovery, out-of-stock blocking, confirmation |
+| Local Engine Benchmark | `npx tsx scripts/eval-local-engine.ts` | 20-case multilingual offline benchmark reporting accuracy, false auto-select rates, clarification trigger rate, and latency (see `EVALS.md`) |
 | Live Gemini Smoke Check | `npx tsx scripts/check-gemini.ts`<br>`npx tsx scripts/smoke-extract.ts` | Model availability + live English, Hindi (Devanagari), and Hinglish extraction timing when `GEMINI_API_KEY` is configured |
 
 ---
@@ -366,17 +366,17 @@ npm run db:reset
 
 1. Run `npm run db:reset` and start the server (`npm run start`).
 2. Launch the installed **Wispr Flow** desktop client and verify microphone permissions and English/Hindi/Hinglish settings.
-3. Open `http://localhost:3000` in Chrome and sign in as `operator.a@orderflow.local`.
+3. Open `http://localhost:3000` in Chrome and sign in as `operator.a@vyaparmitra.local`.
 4. Go to **New order**, focus **Order instruction**, and dictate with your Flow shortcut:
    > *"Sharma Traders, two bottles of Coke 750 and three packs of neem sabun. Usual discount. Deliver tomorrow before ten AM."*
 5. Press **Review order**, use **Voice correction** on the Coke row to dictate `"classic 750"`, verify **₹161.50** and **29 Nov 2026**, and click **Confirm order**.
-6. Verify **Copy confirmation** and **Print order** (`Ctrl+P` A4 preview), check **Catalogue** shows `28` (`COLA750`) and `47` (`SOAP100`), and verify a short-stock request on `ZERO750` (e.g., `15` bottles vs `12` on hand) is blocked from confirmation.
+6. Verify **Copy confirmation** and **Print order** (`Ctrl+P` A4 preview), check **Catalogue** shows `28` (`COLA750`) and `47` (`SOAP100`), and verify a short-stock request on `ZERO750` (e.g., `15` bottles) is blocked.
 
 ---
 
 ## Deployment (Render)
 
-[render.yaml](render.yaml) configures a single Node web service (`npm ci && npm run build`, `npm run start`, health check `/api/health`). Set `DATABASE_RUNTIME_URL`, `DATABASE_RUNTIME_SET_ROLE` (if using Supavisor), `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `ORDERFLOW_SIGNING_SECRET`, and `NEXT_PUBLIC_APP_URL` in Render before deploying. Run migrations via `npm run db:migrate` from a deploy job with `DATABASE_MIGRATION_URL`.
+[render.yaml](render.yaml) configures a single Node web service (`npm ci && npm run build`, `npm run start`, health check `/api/health`). Set `DATABASE_RUNTIME_URL`, `DATABASE_RUNTIME_SET_ROLE` (if using the session pooler), `VYAPAR_MITRA_SIGNING_SECRET`, `VYAPAR_MITRA_SIGNING_KEY_ID`, and optional Gemini credentials.
 
 ---
 
